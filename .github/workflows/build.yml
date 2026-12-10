@@ -108,8 +108,8 @@ jobs:
 
       - name: Build release binary
         env:
-          # debug=1 is line tables only: panics and backtraces from a session resolve to
-          # file:line, without shipping full DWARF in the installed binary.
+          # Cargo debug=1; the packaging step splits the resulting .debug_* out of the
+          # installed binary, so this only costs build time, not package size.
           CARGO_PROFILE_RELEASE_DEBUG: "1"
         run: |
           set -euo pipefail
@@ -135,6 +135,16 @@ jobs:
           deb_version="${version}+ci${RUN_NUMBER}"
 
           rm -rf debroot
+          # debug=1 pulls in ~167 MiB of .debug_* sections, which no installed package
+          # should carry. Split them out: the binary keeps .symtab (so backtraces name
+          # functions) plus a debug link, and addr2line/gdb resolve file:line from the
+          # separate pippin-dbg artifact.
+          objcopy --only-keep-debug target/release/pippin pippin.dbg
+          strip --strip-debug target/release/pippin
+          objcopy --add-gnu-debuglink=pippin.dbg target/release/pippin
+          echo "installed binary $(stat -c%s target/release/pippin) bytes, debuginfo $(stat -c%s pippin.dbg) bytes"
+          readelf -S target/release/pippin | grep -c '\.debug_' | xargs -I{} echo ".debug_* sections left in the shipped binary: {}"
+
           install -Dm755 target/release/pippin debroot/usr/bin/pippin
           if [ -f assets/pippin.svg ]; then
             install -Dm644 assets/pippin.svg debroot/usr/share/icons/hicolor/scalable/apps/pippin.svg
@@ -196,6 +206,14 @@ jobs:
           for want in bitrate rtt loss nack fps decode frozen; do
             grep -q "$want" <<<"$out" || { echo "::error::HUD dropped the ${want} row"; exit 1; }
           done
+
+      - name: Upload split debuginfo
+        uses: actions/upload-artifact@v4
+        with:
+          name: pippin-dbg
+          path: pippin.dbg
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4

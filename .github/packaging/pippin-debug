@@ -177,6 +177,12 @@ cleanup() {
     [ -n "${hud:-}" ] && kill "$hud" 2>/dev/null
     wait "${samp:-0}" "${hud:-0}" 2>/dev/null
     summary
+    if grep -q "panicked" "$log" 2>/dev/null; then
+        # The shipped binary keeps .symtab but not .debug_*, so Rust prints function
+        # names without line numbers; resolve them against the pippin-dbg artifact.
+        echo "pippin-debug: panic recorded; symbolize frames with" \
+            "addr2line -Cfpe pippin.dbg \$(grep -oE '0x[0-9a-f]{8,}' '$log' | head -20)" >&2
+    fi
     # shellcheck disable=SC2012
     ls -1dt "$DEBUG_ROOT"/*/ 2>/dev/null | tail -n "+$((KEEP + 1))" | xargs -r rm -rf
     echo "pippin-debug: exit=$rc bundle=$dir" >&2
