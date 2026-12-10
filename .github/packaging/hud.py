@@ -99,21 +99,44 @@ class Hud:
         except ValueError:
             return None
 
-    def _tile(self, key):
-        tiles = (self.rec or {}).get("tiles") or []
-        vals = [t.get(key) for t in tiles if t.get(key) is not None]
-        return sum(vals) / len(vals) if vals else None
+    def _tile(self, key, how="mean"):
+        """Aggregate a per-tile counter.
+
+        Upstream reports one entry per tile, so a mean lets a stalled region hide
+        behind healthy ones: use "max" for the things that hurt (loss, jitter) and
+        "min" for the things that must not fall (fps).
+        """
+        vals = [float(t[key]) for t in ((self.rec or {}).get("tiles") or []) if t.get(key) is not None]
+        if not vals:
+            return None
+        if how == "max":
+            return max(vals)
+        if how == "min":
+            return min(vals)
+        return sum(vals) / len(vals)
 
     def rows(self):
         r = self.rec
         if r is None:
             return [("hud", "waiting for stats...", "dim")]
         n = self.net
+        op = r.get("op") or {}
         mbit = float(r.get("video_bytes_ps") or 0.0) * 8.0 / 1e6
-        fps = r.get("presented_fps")
-        src = max([float(t.get("fps") or 0.0) for t in (r.get("tiles") or [])] or [0.0])
+        dt = float(r.get("dt") or 1.0)
+        # decode_aus is the number of access units fed to the decoder this interval,
+        # which is what the decode time multiplies against. presented_fps is not
+        # usable here: it counts tile pictures, so with 4 tiles it is ~4x the frame
+        # rate the user sees.
+        aus = r.get("decode_aus")
         avg = r.get("decode_avg_ms")
-        busy = None if avg is None or not fps else float(avg) * float(fps) / 10.0
+        busy = None if avg is None or not aus else float(avg) * float(aus) / (10.0 * dt)
+        jit_bad = self._tile("jitter_ms", "max")
+        jit_mean = self._tile("jitter_ms")
+        loss_bad = self._tile("loss_pct", "max")
+        fps_best = self._tile("fps", "max")
+        fps_worst = self._tile("fps", "min")
+        want = op.get("fps")
+        rtt = r.get("rtt_ms")
         gap = time.time() - self.updated
         out = []
         if gap > 3:
@@ -121,15 +144,17 @@ class Hud:
         out += [
             ("session", f"{int(r.get('session_t') or 0)}s", "fg"),
             ("bitrate", f"{f(mbit)} Mbit/s  Sum {self.mib:.0f} MiB", "fg"),
-            ("rtt", f"{f(r.get('rtt_ms'))} ms", worse(r.get("rtt_ms"), 80, 150)),
-            ("loss", f"{f(self._tile('loss_pre_pct'), 2)} -> {f(self._tile('loss_pct'), 2)} %",
-             worse(self._tile("loss_pct"), 0.5, 2.0)),
-            ("jitter", f"{f(self._tile('jitter_ms'))} ms", worse(self._tile("jitter_ms"), 25, 60)),
+            ("rtt", "-- not echoed by host" if rtt is None and (r.get("session_t") or 0) > 5
+             else f"{f(rtt)} ms", worse(rtt, 80, 150)),
+            ("loss", f"{f(self._tile('loss_pre_pct', 'max'), 2)} -> {f(loss_bad, 2)} % worst tile",
+             worse(loss_bad, 0.5, 2.0)),
+            ("jitter", f"{f(jit_bad)} ms worst  avg {f(jit_mean)}", worse(jit_bad, 25, 60)),
             ("nack", f"{f(r.get('nacks'), 0)}/s retries {f(r.get('nack_retries'), 0)}",
              worse(r.get("nack_retries"), 3, 10)),
-            ("fps", f"{f(fps)} presented / {f(src)} source",
-             "bad" if src and fps and (src - float(fps)) / src > 0.15 else "ok"),
-            ("decode", f"{f(avg)} ms  busy {f(busy, 0)}%", worse(busy, 70, 90)),
+            ("fps", f"{f(fps_best)} best / {f(fps_worst)} worst of {want if want is not None else '--'}",
+             "bad" if fps_best is not None and want and fps_best < 0.6 * float(want)
+             else "bad" if fps_worst is not None and fps_best and fps_worst < 0.5 * fps_best else "ok"),
+            ("decode", f"{f(avg)} ms  {f(aus, 0)} aus/s  busy {f(busy, 0)}%", worse(busy, 70, 90)),
             ("worst", f"{f(r.get('decode_worst_ms'))} ms", worse(r.get("decode_worst_ms"), 33, 80)),
             ("frozen", f"{f(r.get('frozen_ms') or 0, 0)}/s  Sum {int(self.tot.get('frozen', 0))} ms",
              worse(r.get("frozen_ms"), 200, 600)),
@@ -269,10 +294,19 @@ def gui_loop(hud, pos, alpha):
     else:
         if pos:
             sys.stderr.write(f"hud: ignoring PIPPIN_HUD_POS={pos!r} (expected +X+Y)\n")
-        monitors = win.get_display().get_monitors()
-        geo = monitors[0].get_geometry() if monitors else None
-        width = geo.width if geo else 1280
-        want = ((geo.x if geo else 0) + width - 430, (geo.y if geo else 0) + 10)
+        # Gdk.Display.get_monitors() does not exist in this GI build (it hands back an
+        # X11Display), and every menu launch lands here because PIPPIN_HUD_POS is unset.
+        # Screen monitor geometry is the older, introspectable way to find the right edge.
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            screen = win.get_screen()
+            right = 0
+            for i in range(screen.get_n_monitors()):
+                geo = screen.get_monitor_geometry(i)
+                right = max(right, geo.x + geo.width)
+        want = (right or 1280) - 430, 10
 
     def apply_shape():
         if os.environ.get("PIPPIN_HUD_CLICKTHROUGH", "1") == "0":

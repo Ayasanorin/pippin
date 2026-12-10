@@ -89,9 +89,13 @@ sampler() {
     if [ -n "$iface" ] && [ -d "/sys/class/net/$iface/wireless" ]; then kind=wifi; fi
     echo "t,recvq,rcvbuf,rx_bytes,rx_dropped,rx_errors,rx_packets,tx_bytes,iface,kind,signal,tx_rate,rx_rate" > "$net"
     while :; do
-        # pippin's own UDP socket: Recv-Q plus the kernel receive buffer from ss -m.
-        read -r recvq rcvbuf <<<"$(ss -u -a -p -m 2>/dev/null \
-            | awk '/"pippin"/ { q=$2; if (match($0, /rb[0-9]+/)) b=substr($0, RSTART+2, RLENGTH-2); print q+0, b+0; exit }')"
+        # pippin's own UDP socket: the deepest Recv-Q and the granted receive buffer.
+        # With -i, ss prints skmem:(rN,rbN,...) on the line *before* its socket, so the
+        # buffer has to be carried across lines; reading only the pippin line keeps it 0.
+        read -r recvq rcvbuf <<<"$(ss -u -a -p -m -i 2>/dev/null | awk '
+            /skmem:/ { if (match($0, /rb[0-9]+/)) rb = substr($0, RSTART+2, RLENGTH-2) + 0; next }
+            /"pippin"/ { if ($2 + 0 > q) q = $2 + 0; if (rb > b) b = rb }
+            END { print q + 0, b + 0 }')"
         sig=""; txr=""; rxr=""; stats_line="0 0 0 0 0"
         if [ -n "$iface" ] && [ -d "/sys/class/net/$iface/statistics" ]; then
             stats_line="$(paste -sd' ' \
@@ -181,6 +185,10 @@ PY
 cleanup() {
     local rc=$?
     [ -n "${samp:-}" ] && kill "$samp" 2>/dev/null
+    if [ -n "${hud:-}" ] && ! kill -0 "$hud" 2>/dev/null; then
+        # Distinguishes an overlay that died mid-session from one that ran to the end.
+        echo "pippin-debug: the HUD process was already gone when the session ended" >> "$dir/hud.err"
+    fi
     [ -n "${hud:-}" ] && kill "$hud" 2>/dev/null
     wait "${samp:-0}" "${hud:-0}" 2>/dev/null
     summary
@@ -207,7 +215,10 @@ pid=$!
 
 if [ "$HUD" = 1 ] && [ -x /usr/bin/python3 ] && [ -f "$HUD_PY" ]; then
     if [ -n "${DISPLAY:-}" ] && python3 -c 'import gi, cairo' 2>/dev/null; then
-        python3 "$HUD_PY" --stats "$stats" --net "$net" --pid "$pid" --pos "${PIPPIN_HUD_POS:-}" &
+        # The overlay's own diagnostics (click-through status, tracebacks) would otherwise
+        # go to whatever stderr the menu launcher discards, so a dead HUD leaves no trace.
+        python3 "$HUD_PY" --stats "$stats" --net "$net" --pid "$pid" --pos "${PIPPIN_HUD_POS:-}" \
+            > "$dir/hud.err" 2>&1 &
         hud=$!
     else
         echo "pippin-debug: no X display or no python3-gi/pycairo; HUD goes to $dir/hud.txt" >&2
