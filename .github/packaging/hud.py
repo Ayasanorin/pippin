@@ -99,14 +99,22 @@ class Hud:
         except ValueError:
             return None
 
-    def _tile(self, key, how="mean"):
+    def _tile(self, key, how="mean", active=False):
         """Aggregate a per-tile counter.
 
-        Upstream reports one entry per tile, so a mean lets a stalled region hide
-        behind healthy ones: use "max" for the things that hurt (loss, jitter) and
-        "min" for the things that must not fall (fps).
+        Upstream reports one entry per tile, so a mean lets a genuinely stalled region
+        hide behind healthy ones. But a tile over a quiet part of the desktop streams few
+        pictures, and RFC 3550 jitter then grows on its own: across 1945 samples of a real
+        session the lowest-fps tile also carried the highest jitter 98% of the time, with
+        median jitter 878 ms below 5 fps against 18 ms above 25 fps. Score only the tiles
+        that are updating (within half of the busiest one) when the value feeds a colour.
         """
-        vals = [float(t[key]) for t in ((self.rec or {}).get("tiles") or []) if t.get(key) is not None]
+        tiles = [t for t in ((self.rec or {}).get("tiles") or []) if t.get(key) is not None]
+        if active:
+            top = max((float(t.get("fps") or 0.0) for t in tiles), default=0.0)
+            busy = [t for t in tiles if float(t.get("fps") or 0.0) >= 0.5 * top]
+            tiles = busy or tiles
+        vals = [float(t[key]) for t in tiles]
         if not vals:
             return None
         if how == "max":
@@ -130,9 +138,9 @@ class Hud:
         aus = r.get("decode_aus")
         avg = r.get("decode_avg_ms")
         busy = None if avg is None or not aus else float(avg) * float(aus) / (10.0 * dt)
-        jit_bad = self._tile("jitter_ms", "max")
-        jit_mean = self._tile("jitter_ms")
-        loss_bad = self._tile("loss_pct", "max")
+        jit_active = self._tile("jitter_ms", "max", active=True)
+        jit_all = self._tile("jitter_ms", "max")
+        loss_bad = self._tile("loss_pct", "max", active=True)
         fps_best = self._tile("fps", "max")
         fps_worst = self._tile("fps", "min")
         want = op.get("fps")
@@ -146,14 +154,15 @@ class Hud:
             ("bitrate", f"{f(mbit)} Mbit/s  Sum {self.mib:.0f} MiB", "fg"),
             ("rtt", "-- not echoed by host" if rtt is None and (r.get("session_t") or 0) > 5
              else f"{f(rtt)} ms", worse(rtt, 80, 150)),
-            ("loss", f"{f(self._tile('loss_pre_pct', 'max'), 2)} -> {f(loss_bad, 2)} % worst tile",
+            ("loss", f"{f(self._tile('loss_pre_pct', 'max', active=True), 2)} -> {f(loss_bad, 2)} % active tiles",
              worse(loss_bad, 0.5, 2.0)),
-            ("jitter", f"{f(jit_bad)} ms worst  avg {f(jit_mean)}", worse(jit_bad, 25, 60)),
+            ("jitter", f"{f(jit_active)} ms active  up to {f(jit_all)} on quiet tiles",
+             worse(jit_active, 25, 60)),
             ("nack", f"{f(r.get('nacks'), 0)}/s retries {f(r.get('nack_retries'), 0)}",
              worse(r.get("nack_retries"), 3, 10)),
-            ("fps", f"{f(fps_best)} best / {f(fps_worst)} worst of {want if want is not None else '--'}",
+            ("fps", f"{f(fps_best)} of {f(want, 0)} requested  quietest tile {f(fps_worst)}",
              "bad" if fps_best is not None and want and fps_best < 0.6 * float(want)
-             else "bad" if fps_worst is not None and fps_best and fps_worst < 0.5 * fps_best else "ok"),
+             else "warn" if fps_best is not None and want and fps_best < 0.85 * float(want) else "ok"),
             ("decode", f"{f(avg)} ms  {f(aus, 0)} aus/s  busy {f(busy, 0)}%", worse(busy, 70, 90)),
             ("worst", f"{f(r.get('decode_worst_ms'))} ms", worse(r.get("decode_worst_ms"), 33, 80)),
             ("frozen", f"{f(r.get('frozen_ms') or 0, 0)}/s  Sum {int(self.tot.get('frozen', 0))} ms",

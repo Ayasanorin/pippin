@@ -200,11 +200,23 @@ jobs:
           set -euo pipefail
           cat > /tmp/stats.jsonl <<'STATS'
           {"t":1.0,"session_t":1.0,"dt":1.0,"op":{"fps":60,"decoder":"\"vaapi-h265\""},"canvas":[2560,1440],"video_pps":41.2,"video_bytes_ps":1550000.0,"tiles":[{"loss_pct":0.05,"loss_pre_pct":1.2,"jitter_ms":3.1,"fps":59.8}],"nacks":3,"nack_retries":0,"nack_arrival_p50_ms":18.4,"holds_started":1,"holds_filled":1,"holds_given_up":0,"recovery_n":1,"recovery_p50_ms":120,"recovery_max_ms":400,"frozen_ms":40,"concealed_ms":35,"concealed_pictures":1,"decode_aus":41,"decode_avg_ms":7.4,"decode_worst_ms":28,"presented_fps":58.4,"rtt_ms":21}
+          {"t":2.0,"session_t":1100.9,"dt":1.009,"op":{"fps":60,"decoder":"software","render_scale":1,"after_loss":"conceal"},"canvas":[2560,1600],"video_pps":170.5,"video_bytes_ps":157540.7,"max_tile_fps":31.8,"tiles":[{"loss_pct":0.0,"loss_pre_pct":0.0,"jitter_ms":122.3,"fps":5.0},{"loss_pct":0.0,"loss_pre_pct":0.0,"jitter_ms":22.21,"fps":31.8},{"loss_pct":0.0,"loss_pre_pct":0.0,"jitter_ms":22.21,"fps":31.8},{"loss_pct":0.0,"loss_pre_pct":0.0,"jitter_ms":22.19,"fps":31.8}],"nacks":0,"nack_retries":0,"holds_started":0,"holds_given_up":0,"recovery_n":0,"recovery_p50_ms":null,"recovery_max_ms":null,"frozen_ms":10,"concealed_ms":0,"concealed_pictures":0,"decode_aus":104,"decode_avg_ms":3.8,"decode_worst_ms":12.5,"presented_fps":103.1,"rtt_ms":null}
           STATS
-          out="$(timeout 30 python3 .github/packaging/hud.py --text --stats /tmp/stats.jsonl --pid 999999 | head -3)"
+          # The second record is shaped like a real stalled session: four tiles where one
+          # runs at 5 fps with 122 ms jitter while the others are fine. Aggregating the
+          # tiles by mean hides that region, and presented_fps counts tile pictures, so
+          # with four tiles it is ~4x what the user sees on screen. The quiet tile's jitter
+          # has to be reported without setting the colour: across 1945 samples of a live
+          # session the lowest-fps tile also carried the highest jitter 98% of the time
+          # (median 878 ms below 5 fps against 18 ms above 25 fps) purely because it
+          # updates rarely, so scoring it red would cry wolf on any still window.
+          out="$(timeout 30 python3 .github/packaging/hud.py --text --stats /tmp/stats.jsonl --pid 999999 | head -8)"
           echo "$out"
           for want in bitrate rtt loss nack fps decode frozen; do
             grep -q "$want" <<<"$out" || { echo "::error::HUD dropped the ${want} row"; exit 1; }
+          done
+          for want in "22.2 ms active" "up to 122.3 on quiet tiles" "quietest tile 5.0" "not echoed by host"; do
+            grep -q "$want" <<<"$out" || { echo "::error::HUD mis-aggregates tiles: missing ${want}"; exit 1; }
           done
 
       - name: Upload split debuginfo
