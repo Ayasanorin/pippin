@@ -5,6 +5,9 @@ on:
   push:
     paths:
       - '.github/workflows/build.yml'
+  schedule:
+    - cron: '37 3 * * *'
+      timezone: 'Asia/Shanghai'
 
 permissions:
   contents: read
@@ -12,14 +15,56 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   DEB_FILE: pippin_amd64.deb
+  UPSTREAM: jonesy827/pippin
 
 jobs:
+  sync:
+    name: Sync upstream
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream into fork
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch --no-tags upstream main
+          echo "upstream=$(git rev-parse --short upstream/main)" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "fork already contains upstream/main; nothing to do"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "upstream moved: $(git rev-list --count HEAD..upstream/main) new commit(s)"
+            if ! git merge --no-edit upstream/main; then
+              git merge --abort
+              echo "::error::merging ${UPSTREAM}/main conflicts with the fork; resolve it manually"
+              exit 1
+            fi
+            git push origin HEAD:main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
   deb:
     name: amd64 .deb (ubuntu-24.04 / noble)
+    needs: sync
+    if: needs.sync.outputs.changed == 'true' || github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Record synced upstream commit
+        run: echo "Built from ${{ env.UPSTREAM }} @ ${{ needs.sync.outputs.upstream }}"
 
       - name: Enable multiverse
         run: |
@@ -64,12 +109,15 @@ jobs:
           ldd target/release/pippin | sort
 
       - name: Package .deb
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
           summary="$(sed -n 's/^description[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
           [ -n "${version}" ] || version="0.0.0"
           [ -n "${summary}" ] || summary="Linux client for macOS high-performance Screen Sharing"
+          deb_version="${version}+ci${RUN_NUMBER}"
 
           rm -rf debroot
           install -Dm755 target/release/pippin debroot/usr/bin/pippin
@@ -95,17 +143,16 @@ jobs:
           installed_size="$(du -sx --block-size=1024 debroot | cut -f1)"
           cat > debroot/DEBIAN/control <<CONTROL
           Package: pippin
-          Version: ${version}
+          Version: ${deb_version}
           Architecture: amd64
           Maintainer: GitHub Actions CI <noreply@github.com>
           Installed-Size: ${installed_size}
           Depends: libavcodec-extra, libasound2t64, libfdk-aac2
           Section: net
           Priority: optional
-          Homepage: https://github.com/jonesy827/pippin
+          Homepage: https://github.com/${UPSTREAM}
           Description: ${summary}
-           Native Linux client for the macOS high-performance Screen Sharing
-           protocol: HEVC video, clipboard sync, auto-resize and audio.
+           Built automatically from ${UPSTREAM} by GitHub Actions.
           CONTROL
 
           dpkg-deb --build --root-owner-group debroot "${DEB_FILE}"
