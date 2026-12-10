@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Pippin (HUD)
+GenericName=Remote Desktop
+Comment=Connect to a Mac's Screen Sharing with a live connection-quality overlay
+Exec=pippin-debug
+Icon=pippin
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=mac;macos;screen;sharing;vnc;remote;desktop;debug;stats;
+StartupWMClass=pippin

@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# Fork-side debug launcher for pippin.
+#
+# Upstream already collects per-second connection metrics and exposes them through
+# --stats-json; nothing here patches the program. The launcher gives each attempt a
+# unique stats path, keeps the tracing output that a GUI launch would otherwise drop
+# into ~/.xsession-errors, samples the kernel side of the same UDP flow, shows both
+# live, and summarises them when the session ends.
+set -uo pipefail
+
+BIN="${PIPPIN_BIN:-pippin}"
+HUD_PY="${PIPPIN_HUD_PY:-/usr/share/pippin/hud.py}"
+DEBUG_ROOT="${PIPPIN_DEBUG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pippin/debug}"
+KEEP="${PIPPIN_DEBUG_KEEP:-10}"
+HUD="${PIPPIN_HUD:-1}"
+VERBOSE="${PIPPIN_DEBUG_VERBOSE:--vv}"
+
+# The same defaults the plain menu entry uses, so the HUD session behaves identically.
+BASE_ARGS=(--dialog --after-loss conceal --swap-ctrl-cmd)
+read -r -a EXTRA_ARGS <<< "${PIPPIN_EXTRA_ARGS:-}"
+
+dir="$DEBUG_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+if ! mkdir -p "$dir" 2>/dev/null || ! touch "$dir/stats.jsonl" 2>/dev/null; then
+    # metrics.rs only warns and returns when the path is unwritable, so check here.
+    echo "pippin-debug: cannot write $dir/stats.jsonl" >&2
+    exit 1
+fi
+chmod 700 "$dir"
+stats="$dir/stats.jsonl"
+log="$dir/session.log"
+net="$dir/socket.csv"
+echo "pippin-debug: bundle $dir" >&2
+
+snapshot() {
+    {
+        echo "date_utc=$(date -u +%FT%TZ)"
+        echo "argv=$BIN ${BASE_ARGS[*]} ${EXTRA_ARGS[*]} $*"
+        echo "verbose=$VERBOSE RUST_LOG=${RUST_LOG:-<unset>}"
+        echo
+        echo "--- package ---"
+        "$BIN" --version 2>&1 || true
+        dpkg-query -W -f='pippin ${Version} installed=${db:Status-Abbrev}\n' pippin 2>/dev/null \
+            || echo "pippin: not installed via dpkg"
+        command -v readelf >/dev/null && readelf -n "$BIN" 2>/dev/null | sed -n 's/^\s*Build ID:\s*//p' | sed 's/^/build_id=/'
+        echo
+        echo "--- system ---"
+        grep -E '^(PRETTY_NAME|VERSION_CODENAME)=' /etc/os-release 2>/dev/null
+        echo "kernel=$(uname -r) arch=$(uname -m)"
+        echo "session=${XDG_SESSION_TYPE:-?} display=${DISPLAY:-none} desktop=${XDG_CURRENT_DESKTOP:-none}"
+        echo "cpu=$(sed -n 's/^model name\s*:\s*//p' /proc/cpuinfo | head -1) cores=$(nproc)"
+        awk '/MemTotal|MemAvailable/ { printf "%s=%d MiB\n", $1, $2/1024 }' /proc/meminfo
+        echo
+        echo "--- libraries actually resolved at runtime ---"
+        ldd "$(command -v "$BIN" 2>/dev/null || echo "$BIN")" 2>/dev/null | sort | grep -Ei 'avcodec|avutil|avformat|swscale|asound|systemd|not found' || true
+        echo "libfdk-aac: $(ldconfig -p 2>/dev/null | grep -c 'libfdk-aac\.so') candidate(s) (loaded via libloading at runtime)"
+        echo
+        echo "--- video ---"
+        lspci -nn 2>/dev/null | grep -Ei 'vga|display|3d' || echo "lspci unavailable"
+        ls /dev/dri/ 2>/dev/null | sed 's/^/dri: /' || true
+        echo "PIPPIN_VAAPI_DEVICE=${PIPPIN_VAAPI_DEVICE:-<default>}"
+        echo
+        echo "--- audio ---"
+        amixer -c 0 get Master 2>/dev/null | grep -oE 'Mono: [0-9]+%.*' | head -1 || echo "no ALSA mixer on card 0"
+        echo
+        echo "--- network / receive buffer ---"
+        sysctl -n net.core.rmem_max 2>/dev/null | sed 's/^/rmem_max=/'
+        sysctl -n net.core.rmem_default 2>/dev/null | sed 's/^/rmem_default=/'
+        echo "default_route=$(ip -4 route show default 2>/dev/null | head -1)"
+        for st in /sys/class/net/*/statistics/rx_dropped; do
+            ifc=${st#/sys/class/net/}; ifc=${ifc%%/statistics*}
+            [ "$ifc" = lo ] && continue
+            printf 'iface %s rx_dropped=%s rx_errors=%s\n' "$ifc" \
+                "$(cat "$st" 2>/dev/null)" "$(cat "${st%dropped}errors" 2>/dev/null)"
+        done
+    } > "$dir/env.txt" 2>&1
+}
+
+sampler() {
+    local iface kind
+    iface="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    kind=other
+    if [ -n "$iface" ] && [ -d "/sys/class/net/$iface/wireless" ]; then kind=wifi; fi
+    echo "t,recvq,rcvbuf,rx_bytes,rx_dropped,rx_errors,rx_packets,tx_bytes,iface,kind,signal,tx_rate,rx_rate" > "$net"
+    while :; do
+        # pippin's own UDP socket: Recv-Q plus the kernel receive buffer from ss -m.
+        read -r recvq rcvbuf <<<"$(ss -u -a -p -m 2>/dev/null \
+            | awk '/"pippin"/ { q=$2; if (match($0, /rb[0-9]+/)) b=substr($0, RSTART+2, RLENGTH-2); print q+0, b+0; exit }')"
+        sig=""; txr=""; rxr=""; stats_line="0 0 0 0 0"
+        if [ -n "$iface" ] && [ -d "/sys/class/net/$iface/statistics" ]; then
+            stats_line="$(paste -sd' ' \
+                "/sys/class/net/$iface/statistics/rx_bytes" "/sys/class/net/$iface/statistics/rx_dropped" \
+                "/sys/class/net/$iface/statistics/rx_errors" "/sys/class/net/$iface/statistics/rx_packets" \
+                "/sys/class/net/$iface/statistics/tx_bytes" 2>/dev/null)"
+            if [ "$kind" = wifi ]; then
+                link="$(iw dev "$iface" link 2>/dev/null)"
+                sig="$(sed -n 's/.*signal:\s*\(-\?[0-9]*\) dBm.*/\1/p' <<<"$link" | head -1)"
+                txr="$(sed -n 's/.*tx bitrate:\s*\([0-9.]*\).*/\1/p' <<<"$link" | head -1)"
+                rxr="$(sed -n 's/.*rx bitrate:\s*\([0-9.]*\).*/\1/p' <<<"$link" | head -1)"
+            else
+                rxr="$(cat "/sys/class/net/$iface/speed" 2>/dev/null)"
+            fi
+        fi
+        # shellcheck disable=SC2086
+        set -- $stats_line
+        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+            "$(date +%s.%N)" "${recvq:-0}" "${rcvbuf:-0}" "${1:-0}" "${2:-0}" "${3:-0}" "${4:-0}" "${5:-0}" \
+            "${iface:-none}" "$kind" "$sig" "$txr" "$rxr" >> "$net"
+        sleep 1
+    done
+}
+
+summary() {
+    python3 - "$stats" "$log" "$dir/summary.txt" > "$dir/summary.txt" 2>> "$dir/summary.txt" <<'PY'
+import json, statistics, sys
+
+stats_path, log_path, out_path = sys.argv[1:4]
+rows = []
+try:
+    with open(stats_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+except OSError as exc:
+    rows = []
+    print(f"could not read stats: {exc}")
+
+def pct(vals, p):
+    if not vals:
+        return None
+    vals = sorted(vals)
+    return vals[min(len(vals) - 1, int(len(vals) * p))]
+
+out = []
+out.append(f"stats_lines={len(rows)}")
+if rows:
+    rtt = [r["rtt_ms"] for r in rows if r.get("rtt_ms") is not None]
+    loss = [t["loss_pre_pct"] for r in rows for t in (r.get("tiles") or []) if t.get("loss_pre_pct") is not None]
+    frozen = [r.get("frozen_ms") or 0 for r in rows]
+    fps = [r["presented_fps"] for r in rows if r.get("presented_fps") is not None]
+    src = [max((t.get("fps") or 0) for t in (r.get("tiles") or []) or [{"fps": 0}]) for r in rows]
+    busy = [r["decode_avg_ms"] * r["presented_fps"] / 10 for r in rows
+            if r.get("decode_avg_ms") is not None and r.get("presented_fps")]
+    br = [r.get("video_bytes_ps") or 0 for r in rows]
+    out.append(f"duration_s={rows[-1].get('session_t')}")
+    out.append(f"bitrate_Mbit_s avg={statistics.mean(br)*8/1e6:.1f} max={max(br)*8/1e6:.1f}")
+    out.append(f"rtt_ms p50={pct(rtt,0.5)} p95={pct(rtt,0.95)} max={max(rtt) if rtt else None}")
+    out.append(f"loss_pre_pct max={max(loss) if loss else None}")
+    out.append(f"fps presented avg={statistics.mean(fps):.1f} source avg={statistics.mean(src):.1f}" if fps and src else "fps=n/a")
+    out.append(f"decode_busy_pct p50={pct(busy,0.5):.1f} p95={pct(busy,0.95):.1f}" if busy else "decode=n/a")
+    out.append(f"frozen_ms sum={sum(frozen):.0f} worst_1s={max(frozen):.0f}")
+    out.append(f"concealed_ms sum={sum(r.get('concealed_ms') or 0 for r in rows):.0f}")
+    out.append(f"nacks sum={sum(r.get('nacks') or 0 for r in rows):.0f} retries={sum(r.get('nack_retries') or 0 for r in rows):.0f}")
+    out.append(f"recoveries={sum(r.get('recovery_n') or 0 for r in rows):.0f} "
+               f"worst_ms={max((r.get('recovery_max_ms') or 0) for r in rows):.0f}")
+    out.append(f"holds_given_up={sum(r.get('holds_given_up') or 0 for r in rows):.0f}")
+    out.append(f"decoder={rows[-1].get('op', {}).get('decoder')} canvas={rows[-1].get('canvas')}")
+try:
+    lines = open(log_path, encoding="utf-8", errors="replace").read().splitlines()
+except OSError:
+    lines = []
+warn = [ln for ln in lines if " WARN " in ln or "ERROR" in ln]
+udp = [ln for ln in lines if "UDP receive buffer" in ln or "receive buffer" in ln]
+out.append(f"log_lines={len(lines)} warn={len(warn)}")
+out += ["  " + ln for ln in udp[:2]]
+out += ["  " + ln for ln in warn[:15]]
+print("\n".join(out))
+PY
+}
+
+cleanup() {
+    local rc=$?
+    [ -n "${samp:-}" ] && kill "$samp" 2>/dev/null
+    [ -n "${hud:-}" ] && kill "$hud" 2>/dev/null
+    wait "${samp:-0}" "${hud:-0}" 2>/dev/null
+    summary
+    # shellcheck disable=SC2012
+    ls -1dt "$DEBUG_ROOT"/*/ 2>/dev/null | tail -n "+$((KEEP + 1))" | xargs -r rm -rf
+    echo "pippin-debug: exit=$rc bundle=$dir" >&2
+    [ -f "$dir/summary.txt" ] && sed 's/^/  /' "$dir/summary.txt" >&2
+    exit "$rc"
+}
+trap cleanup EXIT
+
+snapshot
+sampler &
+samp=$!
+
+export RUST_BACKTRACE="${RUST_BACKTRACE:-full}"
+[ -n "${RUST_LOG:-}" ] || export RUST_LOG="pippin=trace,wgpu=info,naga=error"
+
+"$BIN" "${BASE_ARGS[@]}" --stats-json "$stats" "${EXTRA_ARGS[@]}" "$VERBOSE" "$@" > >(tee "$log" >/dev/null) 2>&1 &
+pid=$!
+
+if [ "$HUD" = 1 ] && [ -x /usr/bin/python3 ] && [ -f "$HUD_PY" ]; then
+    if [ -n "${DISPLAY:-}" ] && python3 -c 'import gi, cairo' 2>/dev/null; then
+        python3 "$HUD_PY" --stats "$stats" --net "$net" --pid "$pid" --pos "${PIPPIN_HUD_POS:-}" &
+        hud=$!
+    else
+        echo "pippin-debug: no X display or no python3-gi/pycairo; HUD goes to $dir/hud.txt" >&2
+        python3 "$HUD_PY" --text --stats "$stats" --net "$net" --pid "$pid" > "$dir/hud.txt" 2>&1 &
+        hud=$!
+    fi
+fi
+
+wait "$pid"

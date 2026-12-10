@@ -2,12 +2,15 @@ name: Build pippin .deb
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        type: boolean
+        default: false
+        description: Rebuild even when upstream has not moved
   push:
     paths:
       - '.github/workflows/build.yml'
-  schedule:
-    - cron: '37 3 * * *'
-      timezone: 'Asia/Shanghai'
+      - '.github/packaging/**'
 
 permissions:
   contents: read
@@ -57,7 +60,10 @@ jobs:
   deb:
     name: amd64 .deb (ubuntu-24.04 / noble)
     needs: sync
-    if: needs.sync.outputs.changed == 'true' || github.event_name != 'schedule'
+    # A schedule is not used: GitHub has not been delivering schedule events for this
+    # fork (verified with a probe workflow), so pippin-sync-check.timer on the laptop
+    # dispatches this workflow only when upstream has actually moved.
+    if: needs.sync.outputs.changed == 'true' || github.event_name == 'push' || github.event.inputs.force == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -101,10 +107,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          # debug=1 is line tables only: panics and backtraces from a session resolve to
+          # file:line, without shipping full DWARF in the installed binary.
+          CARGO_PROFILE_RELEASE_DEBUG: "1"
         run: |
           set -euo pipefail
           cargo build --release --locked
           ls -l target/release/pippin
+          if readelf -S target/release/pippin | grep -q '\.debug_line'; then
+            echo "line tables present: addr2line will resolve release backtraces"
+          else
+            echo "::warning::no .debug_line section; release backtraces will not symbolize"
+          fi
           echo "--- runtime library closure ---"
           ldd target/release/pippin | sort
 
@@ -139,6 +154,15 @@ jobs:
           StartupWMClass=pippin
           DESKTOP
 
+          # Fork-owned debug launcher and HUD. They live under .github/packaging/ so that
+          # upstream never touches them and merges stay conflict-free.
+          install -Dm755 .github/packaging/pippin-debug debroot/usr/bin/pippin-debug
+          install -Dm755 .github/packaging/hud.py debroot/usr/share/pippin/hud.py
+          install -Dm644 .github/packaging/pippin-hud.desktop debroot/usr/share/applications/pippin-hud.desktop
+          if command -v desktop-file-validate >/dev/null; then
+            desktop-file-validate debroot/usr/share/applications/*.desktop || echo "::warning::desktop-file-validate complained"
+          fi
+
           install -d debroot/DEBIAN
           installed_size="$(du -sx --block-size=1024 debroot | cut -f1)"
           cat > debroot/DEBIAN/control <<CONTROL
@@ -148,6 +172,7 @@ jobs:
           Maintainer: GitHub Actions CI <noreply@github.com>
           Installed-Size: ${installed_size}
           Depends: libavcodec-extra, libasound2t64, libfdk-aac2
+          Recommends: python3-gi, python3-cairo, xdotool
           Section: net
           Priority: optional
           Homepage: https://github.com/${UPSTREAM}
@@ -159,6 +184,18 @@ jobs:
           ls -l "${DEB_FILE}"
           dpkg-deb -I "${DEB_FILE}"
           dpkg-deb -c "${DEB_FILE}"
+
+      - name: Check the HUD parses upstream stats
+        run: |
+          set -euo pipefail
+          cat > /tmp/stats.jsonl <<'STATS'
+          {"t":1.0,"session_t":1.0,"dt":1.0,"op":{"fps":60,"decoder":"\"vaapi-h265\""},"canvas":[2560,1440],"video_pps":41.2,"video_bytes_ps":1550000.0,"tiles":[{"loss_pct":0.05,"loss_pre_pct":1.2,"jitter_ms":3.1,"fps":59.8}],"nacks":3,"nack_retries":0,"nack_arrival_p50_ms":18.4,"holds_started":1,"holds_filled":1,"holds_given_up":0,"recovery_n":1,"recovery_p50_ms":120,"recovery_max_ms":400,"frozen_ms":40,"concealed_ms":35,"concealed_pictures":1,"decode_aus":41,"decode_avg_ms":7.4,"decode_worst_ms":28,"presented_fps":58.4,"rtt_ms":21}
+          STATS
+          out="$(timeout 30 python3 .github/packaging/hud.py --text --stats /tmp/stats.jsonl --pid 999999 | head -3)"
+          echo "$out"
+          for want in bitrate rtt loss nack fps decode frozen; do
+            grep -q "$want" <<<"$out" || { echo "::error::HUD dropped the ${want} row"; exit 1; }
+          done
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
