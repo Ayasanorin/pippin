@@ -231,6 +231,12 @@ jobs:
           for absent in 抖动 冻结 内核 配置 补偿; do
             if grep -q "$absent" <<<"$simple"; then echo "::error::compact view still carries ${absent}"; exit 1; fi
           done
+          # A session's first stats line lands about a second after pippin starts, so an
+          # overlay launched without --pid must not read that gap as a dead session.
+          : > /tmp/empty.jsonl
+          if timeout 6 python3 .github/packaging/hud.py --text --stats /tmp/empty.jsonl >/dev/null 2>&1; then
+            echo "::error::HUD quit before pippin wrote anything"; exit 1
+          fi
           # --text never runs the overlay branch, and that is the one that shipped a crash,
           # so at least make sure it parses.
           python3 -m py_compile .github/packaging/hud.py

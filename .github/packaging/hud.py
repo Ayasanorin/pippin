@@ -68,6 +68,7 @@ class Hud:
         self.pid = pid
         self.simple = simple
         self.off = 0
+        self.started = time.time()
         self.rec = None
         self.net = None
         self.prev_net = None
@@ -221,8 +222,13 @@ class Hud:
 
     def dead(self):
         """True once pippin is gone and no fresh stats arrived."""
-        if time.time() - self.updated < 6:
+        if self.updated and time.time() - self.updated < 6:
             return False
+        if not self.updated:
+            # Nothing has been written yet. That is normal for the first second of a
+            # session, and with no pid to check there is nothing telling a starting
+            # pippin apart from a dead one, so wait out a grace period from launch.
+            return time.time() - self.started > 30
         if self.pid:
             return not os.path.exists(f"/proc/{self.pid}")
         return True
@@ -253,10 +259,11 @@ def _click_through(xid):
 
 
 def _find_xid(token):
-    """xdotool matches --name against name *and* class, so anchor by comparing the
-    resolved window's name instead of with a regex."""
+    """xdotool matches --name as a substring, and the toggle window is named
+    "<token>-grip", so anchor the pattern; a loose search can hand back the toggle and
+    the click-through shape would then be applied to the one window that needs clicks."""
     try:
-        found = subprocess.run(["xdotool", "search", "--name", token],
+        found = subprocess.run(["xdotool", "search", "--name", f"^{token}$"],
                                capture_output=True, text=True, timeout=5).stdout.split()
         for cand in found:
             name = subprocess.run(["xdotool", "getwindowname", cand],
@@ -333,6 +340,35 @@ def gui_loop(hud, pos, alpha):
     win.add(box)
     win.connect("destroy", Gtk.main_quit)
 
+    # The panel's input region is shaped away so it cannot steal clicks from the remote
+    # desktop underneath, which also means nothing on it can be clicked. The toggle lives
+    # in its own small window pinned to the screen corner, and keeps its input region.
+    grip = Gtk.Window(type=Gtk.WindowType.POPUP)
+    grip.set_title(f"{token}-grip")
+    if visual is not None:
+        grip.set_visual(visual)
+    grip.set_decorated(False)
+    grip.set_skip_taskbar_hint(True)
+    grip.set_skip_pager_hint(True)
+    grip.set_accept_focus(False)
+    grip.set_keep_above(True)
+    grip.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+    grip.set_size_request(24, 24)
+    grip_lbl = Gtk.Label()
+    grip_lbl.set_use_markup(True)
+    grip_btn = Gtk.Button()
+    grip_btn.set_relief(Gtk.ReliefStyle.NORMAL)
+    grip_btn.set_focus_on_click(False)
+    grip_btn.add(grip_lbl)
+    grip.add(grip_btn)
+
+    def paint_grip():
+        # The arrow names what the click does, not what is showing: ▴ folds the extra rows
+        # away while the panel is expanded, ▾ brings them back while it is compact.
+        grip_lbl.set_markup(
+            f'<span font_family="{LABEL_FONT}" foreground="{STATES["dim"]}">'
+            f'{"▾" if hud.simple else "▴"}</span>')
+
     right = None
     mx = re.fullmatch(r"([+-]\d+)([+-]\d+)", pos or "")
     if mx:
@@ -374,15 +410,28 @@ def gui_loop(hud, pos, alpha):
             f'<span font_family="{LABEL_FONT}" foreground="{STATES["dim"]}">{k:>{width}}</span>'
             f'<span font_family="{FONT}" foreground="{STATES[s]}"> {v}</span>'
             for k, v, s in rows))
+        # A GtkWindow grows to fit its child but never shrinks back on its own, so the
+        # compact view would keep the full panel's box. Ask for the label's own request;
+        # 20/14 are the .hud padding (9/6) plus its 1px border, doubled.
+        nat = label.get_preferred_size()[1]
+        win.resize(nat.width + 20, nat.height + 14)
         # Filling the label resizes the window, and GTK then drops the earlier move,
         # so re-assert the position every refresh.
+        gw = grip.get_size()[0] or 24
         if right:
             # Monitor geometry and win.move() speak GDK's logical pixels, which on a scaled
             # display are smaller than the physical ones the finished panel measures, so a
             # fixed offset parks the overlay short of the edge. Use the width the label
             # actually got; get_size is 0 until the window is realized, hence the fallback.
             panel = win.get_size()[0] or 430
-            want = (right - panel - 12, 10)
+            at = (right - gw - 12, 10)
+            want = (at[0] - panel - 6, 10)
+        else:
+            at = (want[0] - gw - 6, want[1])
+        # The handle keeps a corner of its own: anchoring it to the panel's edge would make
+        # it jump sideways on every toggle, and the second click would miss it.
+        if grip.get_position()[:2] != at:
+            grip.move(*at)
         if win.get_position()[:2] != want:
             win.move(*want)
         if hud.dead():
@@ -390,7 +439,17 @@ def gui_loop(hud, pos, alpha):
             return False
         return True
 
+    def on_click(*_a):
+        hud.simple = not hud.simple
+        paint_grip()
+        tick()
+        sys.stderr.write(f"hud: switched to the {'compact' if hud.simple else 'full'} view\n")
+        return False
+
+    grip_btn.connect("clicked", on_click)
     win.show_all()
+    grip.show_all()
+    paint_grip()
     tick()
     GLib.timeout_add(400, apply_shape)
     GLib.timeout_add(1000, tick)
