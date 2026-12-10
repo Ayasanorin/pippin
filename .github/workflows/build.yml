@@ -168,11 +168,11 @@ jobs:
           DESKTOP
 
           # Fork-owned debug launcher and HUD. They live under .github/packaging/ so that
-          # upstream never touches them and merges stay conflict-free.
+          # upstream never touches them and merges stay conflict-free. The overlay needs one
+          # menu entry only: its handle folds to the two headline rows and remembers doing so.
           install -Dm755 .github/packaging/pippin-debug debroot/usr/bin/pippin-debug
           install -Dm755 .github/packaging/hud.py debroot/usr/share/pippin/hud.py
           install -Dm644 .github/packaging/pippin-hud.desktop debroot/usr/share/applications/pippin-hud.desktop
-          install -Dm644 .github/packaging/pippin-hud-simple.desktop debroot/usr/share/applications/pippin-hud-simple.desktop
           if command -v desktop-file-validate >/dev/null; then
             desktop-file-validate debroot/usr/share/applications/*.desktop || echo "::warning::desktop-file-validate complained"
           fi
@@ -197,7 +197,18 @@ jobs:
           dpkg-deb --build --root-owner-group debroot "${DEB_FILE}"
           ls -l "${DEB_FILE}"
           dpkg-deb -I "${DEB_FILE}"
-          dpkg-deb -c "${DEB_FILE}"
+          pkg_files="$(dpkg-deb -c "${DEB_FILE}" | awk '{print $NF}')"
+          # Exactly two launchers belong in the menu: the plain client and the HUD one. The
+          # compact variant only existed because folding meant relaunching; the handle folds
+          # in place now and remembers it, so a third entry is a duplicate, not a feature.
+          for want in ./usr/bin/pippin ./usr/bin/pippin-debug ./usr/share/pippin/hud.py \
+                     ./usr/share/applications/pippin.desktop \
+                     ./usr/share/applications/pippin-hud.desktop; do
+            grep -qx "${want}" <<<"${pkg_files}" || { echo "::error::the package is missing ${want}"; exit 1; }
+          done
+          if grep -q 'pippin-hud-simple' <<<"${pkg_files}"; then
+            echo "::error::the duplicate compact menu entry is back"; exit 1
+          fi
 
       - name: Check the HUD parses upstream stats
         run: |
@@ -247,16 +258,19 @@ jobs:
           sudo apt-get install -y --no-install-recommends xvfb xdotool x11-utils \
             gir1.2-gtk-3.0 python3-gi libxext6 > /dev/null
           # The overlay is click-through, so its own handle is the only thing a user can
-          # click: it has to fold on a press-and-release, move on a drag, and never swallow
-          # the click underneath. Xvfb has no window manager and no scaling, which is the
-          # harder of the two cases for the placement maths.
+          # click: it has to fold on a press-and-release, move on a drag, never swallow the
+          # click underneath, and reopen next session the way it was left. Xvfb has no window
+          # manager and no scaling, which is the harder of the two cases for the placement
+          # maths. XDG_STATE_HOME points into the temp dir so a leftover spot or fold from an
+          # earlier run cannot masquerade as the one this run just wrote.
           cat > /tmp/guitest.sh <<'GUITEST'
           #!/bin/bash
           set -uo pipefail
           HUD=.github/packaging/hud.py
           work=$(mktemp -d)
-          pos="$HOME/.local/state/pippin/hud-pos"
-          rm -f "$pos"
+          export XDG_STATE_HOME="$work/state"
+          pos="$XDG_STATE_HOME/pippin/hud-pos"
+          view="$XDG_STATE_HOME/pippin/hud-view"
           echo '{"session_t":1.0,"dt":1.0,"op":{"fps":60,"decoder":"software"},"canvas":[1920,1080],"video_bytes_ps":1550000.0,"tiles":[{"loss_pct":0.05,"loss_pre_pct":1.2,"jitter_ms":3.1,"fps":59.8}],"nacks":3,"decode_aus":41,"decode_avg_ms":7.4,"decode_worst_ms":28,"rtt_ms":21}' > "$work/stats.jsonl"
           : > "$work/live.jsonl"
           ( while :; do tail -1 "$work/stats.jsonl" >> "$work/live.jsonl"; sleep 1; done ) &
@@ -318,11 +332,45 @@ jobs:
           read -r sx sy sw sh <<<"$(rect "$panel")"
           [ "$(grep -c "switched to" "$work/hud.log")" = "$before" ] || fail "the panel took a click it should pass through"
           [ "$sw" = "$qw" ] && [ "$sx" = "$qx" ] || fail "the panel moved when clicked in the middle"
+          xdotool mousemove $((dx + dw / 2)) $((dy + dh / 2))
+          xdotool click 1
+          sleep 1.5
+          read -r fx fy fw fh <<<"$(rect "$panel")"
+          [ "$fw" -lt "$pw" ] || fail "the handle stopped folding after a pass-through click (${pw} -> ${fw})"
+          [ "$(cat "$view" 2>/dev/null)" = compact ] || fail "the fold was not remembered (hud-view: $(cat "$view" 2>/dev/null))"
+          echo "remembered pos=$(cat "$pos") view=$(cat "$view")"
+          # Reconnects are the common case, so the next overlay has to open folded and where
+          # it was dragged. A session that reopens full makes the user click the handle every
+          # time, which is the only thing the removed compact menu entry was for.
+          kill "$hud" 2>/dev/null
+          sleep 1
+          python3 "$HUD" --stats "$work/live.jsonl" > "$work/hud2.log" 2>&1 &
+          hud=$!
+          panel2=""
+          grip2=""
+          for i in $(seq 1 60); do
+              panel2=$(xdotool search --name "^pippin-hud-${hud}$" | head -1) || true
+              grip2=$(xdotool search --name "^pippin-hud-${hud}-grip$" | head -1) || true
+              [ -n "$panel2" ] && [ -n "$grip2" ] && break
+              sleep 1
+          done
+          [ -n "$panel2" ] || { echo "::error::the relaunched overlay never mapped"; sed 's/^/  hud: /' "$work/hud2.log"; kill "$hud" "$feeder" 2>/dev/null; exit 1; }
+          read -r hx hy hw hh <<<"$(rect "$grip2")"
+          read -r jx jy jw jh <<<"$(rect "$panel2")"
+          echo "relaunch panel=$(rect "$panel2") grip=$(rect "$grip2")"
+          [ "$hx" = "$dx" ] && [ "$hy" = "$dy" ] || fail "the relaunched handle sits at $hx,$hy, not the dragged $dx,$dy"
+          [ "$jw" -le $((fw + 2)) ] && [ "$jw" -ge $((fw - 2)) ] || fail "the relaunched panel is ${jw}px, not the folded ${fw}px"
+          xdotool mousemove $((hx + hw / 2)) $((hy + hh / 2))
+          xdotool click 1
+          sleep 1.5
+          read -r kx ky kw kh <<<"$(rect "$panel2")"
+          [ "$kw" -gt "$jw" ] || fail "the relaunched handle no longer expands (${jw} -> ${kw})"
+          [ "$(cat "$view" 2>/dev/null)" = full ] || fail "expanding did not update hud-view (got $(cat "$view" 2>/dev/null))"
           kill "$hud" "$feeder" 2>/dev/null
           echo "HUD handle checks passed"
           rm -rf "$work"
           GUITEST
-          timeout 420 xvfb-run -a -s "-screen 0 1920x1080x24" bash /tmp/guitest.sh
+          timeout 600 xvfb-run -a -s "-screen 0 1920x1080x24" bash /tmp/guitest.sh
 
       - name: Check the debug launcher handles a panic
         run: |

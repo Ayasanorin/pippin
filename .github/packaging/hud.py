@@ -9,6 +9,8 @@ summed here.
 The panel itself is shaped away from the input, so it cannot swallow clicks meant for
 the desktop below it. The handle beside it is the one clickable part: press it to fold
 the panel down to two rows, drag it to move the whole overlay somewhere out of the way.
+Both the fold and the spot survive the session, so the next reconnect reopens the
+overlay where the user left it instead of in the corner at full height.
 """
 import argparse
 import ctypes
@@ -303,7 +305,7 @@ def text_loop(hud, every=1.0):
         time.sleep(every)
 
 
-def gui_loop(hud, pos, alpha):
+def gui_loop(hud, pos, alpha, explicit_simple=False):
     global LABEL_FONT
     import gi
 
@@ -397,8 +399,10 @@ def gui_loop(hud, pos, alpha):
     if not edge_r:
         edge_r, edge_b = 1280, 800
 
-    pos_file = os.path.join(os.environ.get("XDG_STATE_HOME")
-                            or os.path.expanduser("~/.local/state"), "pippin", "hud-pos")
+    state_dir = os.path.join(os.environ.get("XDG_STATE_HOME")
+                             or os.path.expanduser("~/.local/state"), "pippin")
+    pos_file = os.path.join(state_dir, "hud-pos")
+    view_file = os.path.join(state_dir, "hud-view")
 
     def load_spot():
         # --pos names the handle now rather than the panel, so an older offset lands a few
@@ -417,13 +421,32 @@ def gui_loop(hud, pos, alpha):
 
     spot = load_spot()
 
+    if not explicit_simple:
+        # Folding the panel is the compact entry point now, so the choice has to outlive the
+        # session: making someone click the handle again after every reconnect is how the
+        # separate compact launcher ended up written in the first place. Only an explicit
+        # --simple/PIPPIN_HUD_SIMPLE overrides it.
+        try:
+            with open(view_file, encoding="utf-8") as fh:
+                hud.simple = fh.read().strip() == "compact"
+        except OSError:
+            pass
+
     def save_spot():
         try:
-            os.makedirs(os.path.dirname(pos_file), exist_ok=True)
+            os.makedirs(state_dir, exist_ok=True)
             with open(pos_file, "w", encoding="utf-8") as fh:
                 fh.write(f"{int(spot[0])} {int(spot[1])}\n")
         except OSError as exc:
             sys.stderr.write(f"hud: cannot remember the handle spot ({exc})\n")
+
+    def save_view():
+        try:
+            os.makedirs(state_dir, exist_ok=True)
+            with open(view_file, "w", encoding="utf-8") as fh:
+                fh.write("compact\n" if hud.simple else "full\n")
+        except OSError as exc:
+            sys.stderr.write(f"hud: cannot remember the view ({exc})\n")
 
     def place(pw=None, ph=None):
         # Keep the handle inside the screens, then hang the panel to its left. The measured
@@ -514,6 +537,7 @@ def gui_loop(hud, pos, alpha):
             sys.stderr.write(f"hud: handle at {int(spot[0])},{int(spot[1])}\n")
         else:
             hud.simple = not hud.simple
+            save_view()
             paint_grip()
             tick()
             sys.stderr.write(f"hud: switched to the {'compact' if hud.simple else 'full'} view\n")
@@ -543,15 +567,18 @@ def main():
                     help="handle corner offset, like +1230+10 (default: where it was dragged last)")
     ap.add_argument("--alpha", type=float, default=float(os.environ.get("PIPPIN_HUD_ALPHA", "0.72")))
     ap.add_argument("--simple", action="store_true",
-                    default=os.environ.get("PIPPIN_HUD_SIMPLE", "0") == "1",
-                    help="only the frame rate and bitrate rows")
+                    help="only the frame rate and bitrate rows (the overlay otherwise reopens "
+                         "in whichever view the last click left it, or PIPPIN_HUD_SIMPLE=1)")
     args = ap.parse_args()
 
-    hud = Hud(args.stats, args.net or "", args.pid, args.simple)
+    want_simple = args.simple or os.environ.get("PIPPIN_HUD_SIMPLE", "0") == "1"
+    hud = Hud(args.stats, args.net or "", args.pid, want_simple)
     if args.text:
+        # The fallback for a session with no display has no handle to click, so it stays
+        # purely flag-driven rather than following a preference nobody can change here.
         text_loop(hud)
     else:
-        gui_loop(hud, args.pos, max(0.2, min(1.0, args.alpha)))
+        gui_loop(hud, args.pos, max(0.2, min(1.0, args.alpha)), want_simple)
 
 
 if __name__ == "__main__":
