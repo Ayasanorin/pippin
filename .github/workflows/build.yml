@@ -106,6 +106,34 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Apply the H.264 fallback patch
+        run: |
+          set -euo pipefail
+          # src/ stays byte-identical to upstream in this repository so the sync
+          # merge never conflicts. The codec fallback rides as a patch instead,
+          # and it is meant to fail loudly: if upstream moves the offer builder,
+          # the patch has to be re-cut rather than silently dropped.
+          if ! git apply --check .github/patches/h264-probe.patch; then
+            echo "::error::.github/patches/h264-probe.patch no longer applies to upstream src/proto/offers.rs or src/session/media.rs. Re-cut it against ${{ needs.sync.outputs.upstream }}."
+            git diff --stat
+            exit 1
+          fi
+          git apply .github/patches/h264-probe.patch
+          grep -q PIPPIN_VIDEO_CODEC src/proto/offers.rs
+          grep -q PIPPIN_H264_DUMP src/session/media.rs
+          touch h264-probe.applied
+          cargo check --locked
+          # The patch must not disturb an unpatched session: upstream keeps
+          # byte-exact tests for the 0x1c offer, so run them before the build.
+          if ! cargo test --locked proto::offers 2>&1 | tee /tmp/offer-tests.txt \
+               | grep -qE 'test result: ok\. [1-9][0-9]* passed'; then
+            tail -30 /tmp/offer-tests.txt
+            echo "::error::upstream's offer tests did not pass with the patch applied"
+            exit 1
+          fi
+          grep -E 'running [0-9]+ test|test result' /tmp/offer-tests.txt
+          echo "patched: PIPPIN_VIDEO_CODEC=h264 offers the 123 bank alone"
+
       - name: Build release binary
         env:
           # Cargo debug=1; the packaging step splits the resulting .debug_* out of the
@@ -133,6 +161,8 @@ jobs:
           [ -n "${version}" ] || version="0.0.0"
           [ -n "${summary}" ] || summary="Linux client for macOS high-performance Screen Sharing"
           deb_version="${version}+ci${RUN_NUMBER}"
+          # So `pippin-debug`'s env.txt can tell a patched build from a clean one.
+          if [ -f h264-probe.applied ]; then deb_version="${deb_version}.h264probe"; fi
 
           rm -rf debroot
           # debug=1 pulls in ~167 MiB of .debug_* sections, which no installed package
@@ -172,6 +202,7 @@ jobs:
           # menu entry only: its handle folds to the two headline rows and remembers doing so.
           install -Dm755 .github/packaging/pippin-debug debroot/usr/bin/pippin-debug
           install -Dm755 .github/packaging/hud.py debroot/usr/share/pippin/hud.py
+          install -Dm755 .github/packaging/h264-dump-info.py debroot/usr/share/pippin/h264-dump-info.py
           install -Dm644 .github/packaging/pippin-hud.desktop debroot/usr/share/applications/pippin-hud.desktop
           if command -v desktop-file-validate >/dev/null; then
             desktop-file-validate debroot/usr/share/applications/*.desktop || echo "::warning::desktop-file-validate complained"
@@ -202,6 +233,7 @@ jobs:
           # compact variant only existed because folding meant relaunching; the handle folds
           # in place now and remembers it, so a third entry is a duplicate, not a feature.
           for want in ./usr/bin/pippin ./usr/bin/pippin-debug ./usr/share/pippin/hud.py \
+                     ./usr/share/pippin/h264-dump-info.py \
                      ./usr/share/applications/pippin.desktop \
                      ./usr/share/applications/pippin-hud.desktop; do
             grep -qx "${want}" <<<"${pkg_files}" || { echo "::error::the package is missing ${want}"; exit 1; }
@@ -209,6 +241,23 @@ jobs:
           if grep -q 'pippin-hud-simple' <<<"${pkg_files}"; then
             echo "::error::the duplicate compact menu entry is back"; exit 1
           fi
+          # The shipped binary has to carry the fallback, not just the tree it was
+          # cut from: a stale target directory would otherwise ship a clean client
+          # that the launcher's environment variables do nothing to.
+          dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -xO ./usr/bin/pippin > /tmp/shipped-pippin
+          grep -aq PIPPIN_VIDEO_CODEC /tmp/shipped-pippin \
+            || { echo "::error::the packaged binary has no PIPPIN_VIDEO_CODEC"; rm -f /tmp/shipped-pippin; exit 1; }
+          rm -f /tmp/shipped-pippin
+          dpkg-deb -f "${DEB_FILE}" Version | grep -q h264probe \
+            || { echo "::error::the version does not record the applied patch"; exit 1; }
+          python3 -c "import ast,sys; ast.parse(open('.github/packaging/h264-dump-info.py').read())"
+          # The likeliest real outcome is an empty capture, so the analyzer has to
+          # say so plainly instead of tracing back on the user's machine.
+          : > /tmp/empty.bin
+          out="$(python3 .github/packaging/h264-dump-info.py /tmp/empty.bin || true)"
+          grep -q 'nothing recorded' <<<"${out}" \
+            || { echo "::error::the dump analyzer does not report an empty capture"; exit 1; }
+          rm -f /tmp/empty.bin
 
       - name: Check the HUD parses upstream stats
         run: |

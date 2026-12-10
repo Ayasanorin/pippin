@@ -31,6 +31,15 @@ stats="$dir/stats.jsonl"
 log="$dir/session.log"
 net="$dir/socket.csv"
 
+# The evidence build asks the host for H.264 4:2:0 and records what it answers
+# with. Keeping the capture in the bundle means there is no path to remember,
+# and a shared bundle carries the packets alongside the metrics that describe
+# them.
+if [ -n "${PIPPIN_VIDEO_CODEC:-}" ] && [ -z "${PIPPIN_H264_DUMP:-}" ]; then
+    export PIPPIN_H264_DUMP="$dir/h264.bin"
+    echo "pippin-debug: recording $PIPPIN_VIDEO_CODEC packets to $PIPPIN_H264_DUMP" >&2
+fi
+
 # Set the logging environment before snapshot() runs, so env.txt records what pippin
 # actually receives instead of the caller's untouched shell.
 LOG_FROM_CALLER="${RUST_LOG:-}"
@@ -66,6 +75,8 @@ snapshot() {
         lspci -nn 2>/dev/null | grep -Ei 'vga|display|3d' || echo "lspci unavailable"
         ls /dev/dri/ 2>/dev/null | sed 's/^/dri: /' || true
         echo "PIPPIN_VAAPI_DEVICE=${PIPPIN_VAAPI_DEVICE:-<default>}"
+        echo "PIPPIN_VIDEO_CODEC=${PIPPIN_VIDEO_CODEC:-<offer both banks>}"
+        echo "PIPPIN_H264_DUMP=${PIPPIN_H264_DUMP:-<off>}"
         echo
         echo "--- audio ---"
         amixer -c 0 get Master 2>/dev/null | grep -oE 'Mono: [0-9]+%.*' | head -1 || echo "no ALSA mixer on card 0"
