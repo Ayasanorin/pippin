@@ -218,6 +218,34 @@ jobs:
           for want in "22.2 ms active" "up to 122.3 on quiet tiles" "quietest tile 5.0" "not echoed by host"; do
             grep -q "$want" <<<"$out" || { echo "::error::HUD mis-aggregates tiles: missing ${want}"; exit 1; }
           done
+          # --text never runs the overlay branch, and that is the one that shipped a crash,
+          # so at least make sure it parses.
+          python3 -m py_compile .github/packaging/hud.py
+
+      - name: Check the debug launcher handles a panic
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/dbgstub /tmp/dbgempty
+          cat > /tmp/dbgstub/pippin <<'STUB'
+          #!/usr/bin/env bash
+          case "$*" in *--version*) echo "pippin 0.0.0 (stub)"; exit 0;; esac
+          echo "thread 'main' panicked at src/session.rs:412:19:" >&2
+          echo "   0: 0x55e1a2b3c4d5 - pippin::session::FrameStore::apply" >&2
+          exit 101
+          STUB
+          chmod +x /tmp/dbgstub/pippin
+          # No display on the runner, so keep the overlay off; the launcher must still
+          # bundle everything and hand back a hint that names the right debuginfo.
+          out="$(PATH=/tmp/dbgstub:$PATH PIPPIN_BIN=pippin PIPPIN_HUD=0 \
+                 PIPPIN_DEBUG_DIR=/tmp/dbgruns PIPPIN_DEBUGINFO_DIR=/tmp/dbgempty \
+                 .github/packaging/pippin-debug 2>&1 || true)"
+          echo "$out" | sed 's/^/  /'
+          for want in "no debuginfo archived for Build ID" "addr2line -Cfpe" "exit=101"; do
+            grep -q "$want" <<<"$out" || { echo "::error::panic path lost ${want}"; exit 1; }
+          done
+          grep -q "panics=1" /tmp/dbgruns/*/summary.txt || { echo "::error::summary does not count the panic"; exit 1; }
+          ls /tmp/dbgruns/*/env.txt /tmp/dbgruns/*/session.log /tmp/dbgruns/*/socket.csv /tmp/dbgruns/*/summary.txt >/dev/null
+          grep -q "wrapper default" /tmp/dbgruns/*/env.txt || { echo "::error::env.txt does not record the logging setup"; exit 1; }
 
       - name: Upload split debuginfo
         uses: actions/upload-artifact@v4

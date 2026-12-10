@@ -11,6 +11,7 @@ set -uo pipefail
 BIN="${PIPPIN_BIN:-pippin}"
 HUD_PY="${PIPPIN_HUD_PY:-/usr/share/pippin/hud.py}"
 DEBUG_ROOT="${PIPPIN_DEBUG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pippin/debug}"
+DEBUGINFO_DIR="${PIPPIN_DEBUGINFO_DIR:-$HOME/.local/share/pippin/debuginfo}"
 KEEP="${PIPPIN_DEBUG_KEEP:-10}"
 HUD="${PIPPIN_HUD:-1}"
 VERBOSE="${PIPPIN_DEBUG_VERBOSE:--vv}"
@@ -175,7 +176,9 @@ except OSError:
     lines = []
 warn = [ln for ln in lines if " WARN " in ln or "ERROR" in ln]
 udp = [ln for ln in lines if "UDP receive buffer" in ln or "receive buffer" in ln]
-out.append(f"log_lines={len(lines)} warn={len(warn)}")
+pan = [ln for ln in lines if "panicked" in ln]
+out.append(f"log_lines={len(lines)} warn={len(warn)} panics={len(pan)}")
+out += ["  " + ln for ln in pan[:3]]
 out += ["  " + ln for ln in udp[:2]]
 out += ["  " + ln for ln in warn[:15]]
 print("\n".join(out))
@@ -194,9 +197,23 @@ cleanup() {
     summary
     if grep -q "panicked" "$log" 2>/dev/null; then
         # The shipped binary keeps .symtab but not .debug_*, so Rust prints function
-        # names without line numbers; resolve them against the pippin-dbg artifact.
-        echo "pippin-debug: panic recorded; symbolize frames with" \
-            "addr2line -Cfpe pippin.dbg \$(grep -oE '0x[0-9a-f]{8,}' '$log' | head -20)" >&2
+        # names without line numbers. The split debuginfo is archived under the Build ID
+        # of the binary it was cut from, so a bundle can always find its own symbols.
+        frames="$(grep -oE '0x[0-9a-f]{8,}' "$log" | head -20 | tr '\n' ' ')"
+        bid="$(readelf -n "$(command -v "$BIN" 2>/dev/null || echo "$BIN")" 2>/dev/null \
+            | sed -n 's/.*Build ID:\s*//p' | tr -d ' \n')"
+        archive="$(ls -1t "$DEBUGINFO_DIR"/pippin-${bid}-dbg.zip 2>/dev/null | head -1)"
+        if [ -n "$archive" ] && unzip -l "$archive" pippin.dbg >/dev/null 2>&1; then
+            dbg="${XDG_CACHE_HOME:-$HOME/.cache}/pippin/${bid}.dbg"
+            mkdir -p "${dbg%/*}" && unzip -p "$archive" pippin.dbg > "$dbg" 2>/dev/null
+            echo "pippin-debug: panic recorded; symbolize frames with" >&2
+            echo "  addr2line -Cfpe $dbg $frames" >&2
+        else
+            echo "pippin-debug: panic recorded, but no debuginfo archived for Build ID ${bid:-unknown}." >&2
+            echo "  Fetch the pippin-dbg artifact of the CI run that built this package into" >&2
+            echo "  $DEBUGINFO_DIR/pippin-${bid:-BUILDID}-dbg.zip and re-run, or symbolize with" >&2
+            echo "  addr2line -Cfpe pippin.dbg $frames" >&2
+        fi
     fi
     # shellcheck disable=SC2012
     ls -1dt "$DEBUG_ROOT"/*/ 2>/dev/null | tail -n "+$((KEEP + 1))" | xargs -r rm -rf
