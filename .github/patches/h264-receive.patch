@@ -819,7 +819,7 @@ index 8821956..b511109 100644
 +    }
 +}
 diff --git a/src/session/media.rs b/src/session/media.rs
-index 5b0568e..c721d5d 100644
+index 5b0568e..306d6a2 100644
 --- a/src/session/media.rs
 +++ b/src/session/media.rs
 @@ -2,7 +2,7 @@
@@ -940,7 +940,7 @@ index 5b0568e..c721d5d 100644
          }
      }
  
-@@ -582,6 +632,10 @@ fn push_annexb(out: &mut Vec<u8>, nal: &[u8]) {
+@@ -582,6 +632,17 @@ fn push_annexb(out: &mut Vec<u8>, nal: &[u8]) {
  /// (e.g. 4:4:4 on GPUs without support); give up on it after this many
  /// access units.
  const HW_GRACE_AUS: u32 = 120;
@@ -948,10 +948,17 @@ index 5b0568e..c721d5d 100644
 +/// often. Only a keyframe restarts decoding, the host sends one on its own
 +/// every 80 s or so, and its own throttle is 500 ms, so tighter is wasted.
 +const AVC_IDR_RETRY: Duration = Duration::from_millis(700);
++/// Stop holding the last good picture after this long. Holding is only worth a
++/// frozen screen while the keyframe is close, and on the H.264 bank it isn't:
++/// the host answers FIR late or not at all (a 2% loss over a clean link froze the
++/// screen for 14 s across some 25 requests, ending only on the stall reset), so
++/// past this the surviving slices are decoded again: smeared, but moving, while
++/// the asking continues. HEVC keeps holding, since its refresh pictures do come.
++const AVC_HOLD_LIMIT: Duration = Duration::from_millis(1000);
  /// The host sends a frame's changed tiles back to back. Decoded pictures are
  /// held until input has been idle this long, so siblings still on the wire
  /// or in the decoder land in the same presented frame.
-@@ -603,6 +657,12 @@ struct DecodeLoop {
+@@ -603,6 +664,20 @@ struct DecodeLoop {
      /// and reset the DPB for all of them, so per-tile flags for the other
      /// tiles would never clear.
      awaiting_idr: bool,
@@ -961,14 +968,24 @@ index 5b0568e..c721d5d 100644
 +    /// When the current hold on the last good picture began, so the keyframe
 +    /// retry can be paced; None while pictures are being fed.
 +    frozen_since: Option<Instant>,
++    /// When the screen was first frozen by a loss, which the retry pacing
++    /// clock cannot say because it is rewound on every request. None until a
++    /// loss freezes the picture, so the wait for the very first IDR after the
++    /// handshake is never cut short.
++    hold_since: Option<Instant>,
++    /// The hold on this outage has been given up and pictures are being
++    /// concealed again; only used to log the change once.
++    hold_relaxed: bool,
      pts: i64,
      /// Tile, DONL, whether a hold recovered it, the IRAP epoch and whether
      /// it was fed after a loss (concealed), per decoder input.
-@@ -759,34 +819,57 @@ impl DecodeLoop {
+@@ -759,34 +834,58 @@ impl DecodeLoop {
              }
          }
          self.awaiting_idr = true;
 +        self.frozen_since = Some(Instant::now());
++        self.hold_since = None;
++        self.hold_relaxed = false;
          self.origin.clear();
          self.fed_without_output = self.decoder.backend().is_hw().then_some(0);
      }
@@ -998,7 +1015,8 @@ index 5b0568e..c721d5d 100644
 +        // because HEVC has refresh pictures: H.264 restarts at an IDR, and the
 +        // captured stream carried one per 528 access units, so concealing here
 +        // would smear the screen for most of a GOP. Hold the last good
-+        // picture and force a keyframe instead, whatever the flag asked for.
++        // picture and force a keyframe instead, whatever the flag asked for —
++        // but only for as long as a keyframe can plausibly be on its way.
 +        let conceal =
 +            au.codec == VideoCodec::Hevc && self.shared.op().after_loss == AfterLoss::Conceal;
          if !conceal && self.lossy {
@@ -1009,13 +1027,15 @@ index 5b0568e..c721d5d 100644
          }
          if !au.complete {
              self.loss_keyframe(tile, self.epoch, KeyframeCause::Gap);
-             if !conceal {
-                 self.awaiting_idr = true;
-+                self.hold();
+-            if !conceal {
+-                self.awaiting_idr = true;
++            self.awaiting_idr = true;
++            self.hold();
++            if self.keep_frozen(conceal) {
                  return;
              }
-             // Concealing: decode the slices that did arrive.
-             self.lossy = true;
+-            // Concealing: decode the slices that did arrive.
+-            self.lossy = true;
          }
 -        if !au.nalus.iter().any(|n| hevc::is_slice(n)) {
 +        if !au.nalus.iter().any(|n| rtp::is_slice(codec, n)) {
@@ -1027,11 +1047,22 @@ index 5b0568e..c721d5d 100644
          let bytes: u64 = au.nalus.iter().map(|n| n.len() as u64).sum();
          let m = &self.shared.metrics;
          if irap {
-@@ -812,12 +895,13 @@ impl DecodeLoop {
+@@ -796,7 +895,7 @@ impl DecodeLoop {
+             self.irap_follow &= !(1 << tile);
+             m.irap_follow_bytes.fetch_add(bytes, Ordering::Relaxed);
+         }
+-        if self.awaiting_idr && !irap {
++        if self.awaiting_idr && !irap && self.keep_frozen(conceal) {
+             return;
+         }
+         let mut annexb = Vec::with_capacity(au.nalus.iter().map(|n| n.len() + 4).sum::<usize>() + 256);
+@@ -812,12 +911,15 @@ impl DecodeLoop {
              }
              self.active_sps = self.params.sps.clone();
              self.awaiting_idr = false;
 +            self.frozen_since = None;
++            self.hold_since = None;
++            self.hold_relaxed = false;
              self.lossy = false;
              self.epoch += 1;
              self.irap_follow = follow_mask(self.shared.tiles.load(Ordering::Relaxed) as usize, tile);
@@ -1042,7 +1073,7 @@ index 5b0568e..c721d5d 100644
              push_annexb(&mut annexb, nal);
          }
  
-@@ -833,7 +917,7 @@ impl DecodeLoop {
+@@ -833,15 +935,18 @@ impl DecodeLoop {
          let concealed_in_flight = self.origin.values().any(|o| o.4);
          self.decoder.set_lenient(self.lossy || concealed_in_flight);
          let ok = self.decoder.decode(&annexb, self.pts, &mut |p| pictures.push(p));
@@ -1051,7 +1082,11 @@ index 5b0568e..c721d5d 100644
          let took = started.elapsed();
          self.stats.record(slices, pictures.len(), took);
          self.shared.metrics.decoded(took);
-@@ -842,6 +926,7 @@ impl DecodeLoop {
+         if !ok {
+-            if conceal {
++            if conceal || self.hold_expired() {
++                // Already past the point where holding pays; keep the picture
++                // moving even though this one damaged the reference chain.
                  self.lossy = true;
              } else {
                  self.awaiting_idr = true;
@@ -1059,7 +1094,7 @@ index 5b0568e..c721d5d 100644
              }
              // A concealed incomplete access unit failing is the same loss,
              // already asked for.
-@@ -864,6 +949,11 @@ impl DecodeLoop {
+@@ -864,6 +969,11 @@ impl DecodeLoop {
              let why = if silent { "produced no pictures" } else { "can't show this stream" };
              tracing::warn!("{:?} decoder {why}; falling back", self.decoder.backend());
              decoder::remember_broken(self.decoder.backend());
@@ -1071,7 +1106,7 @@ index 5b0568e..c721d5d 100644
              // The old backend's pictures may have another layout than the
              // next one's; mixed in one frame they'd make the renderer
              // rebuild its textures mid-upload. Drop them all.
-@@ -922,6 +1012,32 @@ impl DecodeLoop {
+@@ -922,6 +1032,63 @@ impl DecodeLoop {
          let _ = self.fb.send(Feedback::Keyframe(Some(tile), cause));
      }
  
@@ -1082,6 +1117,35 @@ index 5b0568e..c721d5d 100644
 +        if self.frozen_since.replace(Instant::now()).is_none() {
 +            tracing::info!("holding the last frame until {} restarts it", self.codec.as_str());
 +        }
++        self.hold_since.get_or_insert_with(Instant::now);
++    }
++
++    /// Whether the freeze on the current outage has outlived its use: the keyframe
++    /// that would end it has not come, so the choice is no longer between a clean
++    /// picture and a smeared one but between a smeared one and no picture at all.
++    fn hold_expired(&self) -> bool {
++        self.codec == VideoCodec::H264
++            && self.hold_since.is_some_and(|since| since.elapsed() >= AVC_HOLD_LIMIT)
++    }
++
++    /// Whether a picture that cannot be trusted should still wait behind the
++    /// freeze (`true`) or be fed to the decoder as the smeared thing it is
++    /// (`false`). The flag's HEVC repair always feeds; the H.264 hold feeds once
++    /// [AVC_HOLD_LIMIT] has passed, since a keyframe that late is not coming.
++    fn keep_frozen(&mut self, conceal: bool) -> bool {
++        if !conceal && !self.hold_expired() {
++            return true;
++        }
++        if !conceal && !self.hold_relaxed {
++            self.hold_relaxed = true;
++            tracing::info!(
++                "no {} keyframe after {} ms of holding; decoding what arrives until the picture restarts",
++                self.codec.as_str(),
++                AVC_HOLD_LIMIT.as_millis()
++            );
++        }
++        self.lossy = true;
++        false
 +    }
 +
 +    /// Pace the keyframe requests while holding. The host throttles its own
@@ -1090,6 +1154,8 @@ index 5b0568e..c721d5d 100644
 +    fn retry_keyframe(&mut self) {
 +        if !self.awaiting_idr {
 +            self.frozen_since = None;
++            self.hold_since = None;
++            self.hold_relaxed = false;
 +            return;
 +        }
 +        if self.codec == VideoCodec::Hevc {
@@ -1104,7 +1170,7 @@ index 5b0568e..c721d5d 100644
      fn flush(&mut self, why: Flush) {
          let Some(started) = self.batch_started.take() else { return };
          if self.batch.is_empty() {
-@@ -965,6 +1081,7 @@ pub(super) fn decoder(shared: Arc<Shared>, rx: Receiver<DecoderMsg>, fb: Sender<
+@@ -965,6 +1132,7 @@ pub(super) fn decoder(shared: Arc<Shared>, rx: Receiver<DecoderMsg>, fb: Sender<
      tracing::info!("video decoder: {:?}", decoder.backend());
      shared.metrics.set_decoder(decoder.backend().name());
      let hw = decoder.backend().is_hw();
@@ -1112,16 +1178,18 @@ index 5b0568e..c721d5d 100644
      let mut st = DecodeLoop {
          shared: shared.clone(),
          opts,
-@@ -973,6 +1090,8 @@ pub(super) fn decoder(shared: Arc<Shared>, rx: Receiver<DecoderMsg>, fb: Sender<
+@@ -973,6 +1141,10 @@ pub(super) fn decoder(shared: Arc<Shared>, rx: Receiver<DecoderMsg>, fb: Sender<
          params: ParamSets::default(),
          active_sps: None,
          awaiting_idr: true,
 +        codec,
 +        frozen_since: Some(Instant::now()),
++        hold_since: None,
++        hold_relaxed: false,
          pts: 0,
          origin: HashMap::new(),
          epoch: 0,
-@@ -1018,7 +1137,10 @@ pub(super) fn decoder(shared: Arc<Shared>, rx: Receiver<DecoderMsg>, fb: Sender<
+@@ -1018,10 +1190,16 @@ pub(super) fn decoder(shared: Arc<Shared>, rx: Receiver<DecoderMsg>, fb: Sender<
                  st.batch_started = None;
                  st.restart(false);
              }
@@ -1132,7 +1200,14 @@ index 5b0568e..c721d5d 100644
 +            }
              Err(RecvTimeoutError::Disconnected) => return,
          }
-         shared.metrics.awaiting_idr.store(st.awaiting_idr, Ordering::Relaxed);
+-        shared.metrics.awaiting_idr.store(st.awaiting_idr, Ordering::Relaxed);
++        // Only a screen that is actually held counts as frozen: once the hold is
++        // given up the pictures move again, and those seconds belong to
++        // `concealed_ms` and the HUD's damaged state instead.
++        shared.metrics.awaiting_idr.store(st.awaiting_idr && !st.hold_relaxed, Ordering::Relaxed);
+     }
+ }
+ 
 diff --git a/src/session/mod.rs b/src/session/mod.rs
 index 92d1ed2..a18915a 100644
 --- a/src/session/mod.rs
