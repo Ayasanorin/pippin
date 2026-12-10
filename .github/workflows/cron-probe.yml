@@ -3,10 +3,11 @@ name: Cron probe (temporary)
 on:
   schedule:
     - cron: '*/5 * * * *'
+  workflow_dispatch:
 
 jobs:
   probe:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - run: echo "probe fired; event=${{ github.event_name }}; build.yml on default branch reachable"
+      - run: echo "probe fired; event=${{ github.event_name }}"
