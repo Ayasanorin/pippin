@@ -106,33 +106,41 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Apply the H.264 fallback patch
+      - name: Apply the H.264 receive path patch
         run: |
           set -euo pipefail
           # src/ stays byte-identical to upstream in this repository so the sync
           # merge never conflicts. The codec fallback rides as a patch instead,
-          # and it is meant to fail loudly: if upstream moves the offer builder,
-          # the patch has to be re-cut rather than silently dropped.
-          if ! git apply --check .github/patches/h264-probe.patch; then
-            echo "::error::.github/patches/h264-probe.patch no longer applies to upstream src/proto/offers.rs or src/session/media.rs. Re-cut it against ${{ needs.sync.outputs.upstream }}."
+          # and it is meant to fail loudly: if upstream moves the offer builder or
+          # the decode loop, the patch has to be re-cut rather than dropped.
+          if ! git apply --check .github/patches/h264-receive.patch; then
+            echo "::error::.github/patches/h264-receive.patch no longer applies to upstream src/. Re-cut it against ${{ needs.sync.outputs.upstream }}."
             git diff --stat
             exit 1
           fi
-          git apply .github/patches/h264-probe.patch
-          grep -q PIPPIN_VIDEO_CODEC src/proto/offers.rs
-          grep -q PIPPIN_H264_DUMP src/session/media.rs
-          touch h264-probe.applied
+          git apply .github/patches/h264-receive.patch
+          grep -q video_codec src/main.rs
+          grep -q 'pub mod h264' src/rtp/mod.rs
+          grep -q AVC_IDR_RETRY src/session/media.rs
+          touch h264-receive.applied
           cargo check --locked
-          # The patch must not disturb an unpatched session: upstream keeps
-          # byte-exact tests for the 0x1c offer, so run them before the build.
-          if ! cargo test --locked proto::offers 2>&1 | tee /tmp/offer-tests.txt \
-               | grep -qE 'test result: ok\. [1-9][0-9]* passed'; then
-            tail -30 /tmp/offer-tests.txt
-            echo "::error::upstream's offer tests did not pass with the patch applied"
+          # Upstream keeps byte-exact tests for the 0x1c offer and for the
+          # assembler's gap and hold bookkeeping, so the whole suite is the gate:
+          # an unchosen HEVC session must behave exactly as it does today.
+          if ! cargo test --locked 2>&1 | tee /tmp/tests.txt \
+               | grep -qE 'test result: ok\. [4-9][0-9]* passed'; then
+            tail -40 /tmp/tests.txt
+            echo "::error::the test suite did not pass with the patch applied"
             exit 1
           fi
-          grep -E 'running [0-9]+ test|test result' /tmp/offer-tests.txt
-          echo "patched: PIPPIN_VIDEO_CODEC=h264 offers the 123 bank alone"
+          grep -E 'test result' /tmp/tests.txt
+          for t in h264_offer_names_one_bank_and_one_tile depayload_variants \
+                   h264_orders_on_sequence_alone hold_is_given_up; do
+            grep -q "${t} \... ok" /tmp/tests.txt \
+              || { echo "::error::${t} did not run"; exit 1; }
+          done
+          rm -f /tmp/tests.txt
+          echo "patched: --video-codec h264 offers the 123 bank alone and decodes it"
 
       - name: Build release binary
         env:
@@ -150,6 +158,9 @@ jobs:
           fi
           echo "--- runtime library closure ---"
           ldd target/release/pippin | sort
+          # The flag has to reach the shipped binary, not just the tree.
+          ./target/release/pippin --help | grep -q -- '--video-codec' \
+            || { echo "::error::--video-codec is missing from --help"; exit 1; }
 
       - name: Package .deb
         env:
@@ -162,7 +173,7 @@ jobs:
           [ -n "${summary}" ] || summary="Linux client for macOS high-performance Screen Sharing"
           deb_version="${version}+ci${RUN_NUMBER}"
           # So `pippin-debug`'s env.txt can tell a patched build from a clean one.
-          if [ -f h264-probe.applied ]; then deb_version="${deb_version}.h264probe"; fi
+          if [ -f h264-receive.applied ]; then deb_version="${deb_version}.h264"; fi
 
           rm -rf debroot
           # debug=1 pulls in ~167 MiB of .debug_* sections, which no installed package
@@ -245,10 +256,12 @@ jobs:
           # cut from: a stale target directory would otherwise ship a clean client
           # that the launcher's environment variables do nothing to.
           dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -xO ./usr/bin/pippin > /tmp/shipped-pippin
-          grep -aq PIPPIN_VIDEO_CODEC /tmp/shipped-pippin \
-            || { echo "::error::the packaged binary has no PIPPIN_VIDEO_CODEC"; rm -f /tmp/shipped-pippin; exit 1; }
+          for needle in PIPPIN_VIDEO_CODEC PIPPIN_H264_DUMP video-codec; do
+            grep -aq "${needle}" /tmp/shipped-pippin \
+              || { echo "::error::the packaged binary has no ${needle}"; rm -f /tmp/shipped-pippin; exit 1; }
+          done
           rm -f /tmp/shipped-pippin
-          dpkg-deb -f "${DEB_FILE}" Version | grep -q h264probe \
+          dpkg-deb -f "${DEB_FILE}" Version | grep -q '\.h264$' \
             || { echo "::error::the version does not record the applied patch"; exit 1; }
           python3 -c "import ast,sys; ast.parse(open('.github/packaging/h264-dump-info.py').read())"
           # The likeliest real outcome is an empty capture, so the analyzer has to

@@ -1,0 +1,1233 @@
+diff --git a/src/main.rs b/src/main.rs
+index b04b400..21bc3d0 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -27,6 +27,7 @@ use anyhow::{Context, Result, bail};
+ use clap::Parser;
+ 
+ use proto::handshake::SessionMode;
++use proto::offers::CodecChoice;
+ use rtp::assembler::HoldMode;
+ use video::decoder::DecoderKind;
+ 
+@@ -86,6 +87,14 @@ struct Cli {
+     /// whatever arrived, so the picture keeps moving but is smeared.
+     #[arg(long, value_enum, default_value_t = session::AfterLoss::Idr)]
+     after_loss: session::AfterLoss,
++    /// Video codec to ask the host for. hevc is the high-performance stream:
++    /// 4:4:4 colour, four tiles per frame and refresh pictures that repaint a
++    /// lost area within a second. h264 is 4:2:0 on one tile, which almost any
++    /// GPU decodes in hardware, and it restarts only at an IDR, so a loss holds
++    /// the last frame until one arrives. auto means hevc until a connection
++    /// shows this machine has no hardware path for 4:4:4, then h264.
++    #[arg(long, value_enum, default_value_t = CodecChoice::default())]
++    video_codec: CodecChoice,
+     /// Append one JSON line of link and recovery metrics per second to this
+     /// file, for experiments.
+     #[arg(long)]
+@@ -189,6 +198,7 @@ fn run() -> Result<()> {
+         .with_target(false)
+         .init();
+     video::decoder::set_log_level(cli.verbose > 0);
++    proto::offers::set_codec_choice(cli.video_codec);
+ 
+     if let Some(s) = cli.scale
+         && !(1.0..=3.0).contains(&s) {
+diff --git a/src/proto/offers.rs b/src/proto/offers.rs
+index 88df05d..49b05ce 100644
+--- a/src/proto/offers.rs
++++ b/src/proto/offers.rs
+@@ -6,6 +6,7 @@
+ //! tiles; the audio offer must be present for the host to start streaming.
+ 
+ use std::io::Write;
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+ 
+ use flate2::Compression;
+ use flate2::write::ZlibEncoder;
+@@ -25,6 +26,121 @@ const HEVC_PARAMS: &[u8] =
+ const HEVC_PARAMS_NO_LTR: &[u8] = b"FLS;MS:-1;LF:-1;CABAC;POS:0;EOD:1;HTS:2;RR:3;AR:16/9,5/8;XR:16/9,5/8;";
+ const AVC_PARAMS: &[u8] = b"FLS;LF:-1;POS:5;EOD:1;HTS:2;RR:3;POSE:4;AR:16/9,5/8;XR:16/9,5/8;";
+ 
++/// The bank tagged 100 is the one the host answers with HEVC 4:4:4; 123
++/// yields H.264 4:2:0.
++pub const HEVC_PT: u8 = 100;
++pub const H264_PT: u8 = 123;
++
++/// A GPU without HEVC Range Extensions support decodes 4:4:4 in software and
++/// cannot keep up with a live screen, but decodes H.264 4:2:0 in hardware.
++/// Only the H.264 bank can be offered for such a device: with both banks the
++/// host always answers HEVC.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum VideoCodec {
++    Hevc,
++    H264,
++}
++
++/// `--video-codec`: what to ask the host for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
++#[repr(u8)]
++pub enum CodecChoice {
++    /// HEVC 4:4:4, switching to H.264 on the next connection if this machine
++    /// shows it cannot put 4:4:4 on screen through a hardware decoder.
++    Auto,
++    Hevc,
++    H264,
++}
++
++/// What [`std::env::var`] says; `auto` is the answer for anything unset or
++/// unrecognised, so a typo cannot silently downgrade a good machine.
++impl Default for CodecChoice {
++    fn default() -> Self {
++        let want = std::env::var("PIPPIN_VIDEO_CODEC").unwrap_or_default();
++        match want.trim().to_ascii_lowercase().as_str() {
++            "h264" | "123" => Self::H264,
++            "hevc" | "100" => Self::Hevc,
++            _ => Self::Auto,
++        }
++    }
++}
++
++impl CodecChoice {
++    fn from_u8(v: u8) -> Self {
++        match v {
++            1 => Self::Hevc,
++            2 => Self::H264,
++            _ => Self::Auto,
++        }
++    }
++}
++
++static CHOICE: AtomicU8 = AtomicU8::new(CodecChoice::Auto as u8);
++/// Latched once a session proves that HEVC 4:4:4 has no hardware path here.
++/// Only the auto choice reads it; a hand-picked codec stays put.
++static NO_HW_444: AtomicBool = AtomicBool::new(false);
++
++/// Set from the command line before the first offer is built.
++pub fn set_codec_choice(choice: CodecChoice) {
++    CHOICE.store(choice as u8, Ordering::Relaxed);
++}
++
++/// The codec to offer, and the one the decode side must therefore expect.
++/// Anything but auto is byte-for-byte the fixed offer; auto keeps HEVC until
++/// a session shows 4:4:4 landing in software, because the HEVC stream carries
++/// refresh pictures that make loss recovery far better than an H.264 GOP.
++pub fn offered_codec() -> VideoCodec {
++    match CodecChoice::from_u8(CHOICE.load(Ordering::Relaxed)) {
++        CodecChoice::Hevc => VideoCodec::Hevc,
++        CodecChoice::H264 => VideoCodec::H264,
++        CodecChoice::Auto if NO_HW_444.load(Ordering::Relaxed) => VideoCodec::H264,
++        CodecChoice::Auto => VideoCodec::Hevc,
++    }
++}
++
++/// Remember that 4:4:4 had no hardware path, so the next connection asks for
++/// H.264 instead of decoding the screen slower than it changes.
++pub fn note_no_hardware_444() {
++    if !NO_HW_444.swap(true, Ordering::Relaxed)
++        && CodecChoice::from_u8(CHOICE.load(Ordering::Relaxed)) == CodecChoice::Auto
++    {
++        tracing::warn!(
++            "no hardware path for HEVC 4:4:4; asking for {} on the next connection",
++            VideoCodec::H264.as_str()
++        );
++    }
++}
++
++/// How many SSRCs make up one frame before the answer says otherwise. The
++/// H.264 bank is offered with a single tile, and the host reports the tile
++/// count it used as 0 for such a stream, which the answer parser drops;
++/// seeding 1 here is what lets the tile map adopt the one SSRC that ever
++/// arrives instead of waiting for four that never will.
++pub fn initial_tiles() -> u32 {
++    match offered_codec() {
++        VideoCodec::H264 => 1,
++        VideoCodec::Hevc => TILES_PER_FRAME as u32,
++    }
++}
++
++impl VideoCodec {
++    /// The codec an incoming payload type names.
++    pub fn from_pt(pt: u8) -> Option<Self> {
++        match pt {
++            HEVC_PT => Some(Self::Hevc),
++            H264_PT => Some(Self::H264),
++            _ => None,
++        }
++    }
++
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::Hevc => "HEVC 4:4:4",
++            Self::H264 => "H.264 4:2:0",
++        }
++    }
++}
++
+ /// Stream config flag bits in the 0x1c header (see [`MediaOffer::message`]).
+ /// "60 fps supported" for video stream 1 and stream 2; with both clear the
+ /// host is expected to encode at 30 fps (unverified). The daemon forces both
+@@ -193,6 +309,16 @@ fn endpoint_info() -> Vec<u8> {
+ }
+ 
+ fn media_blob(mode: i64, session_id: u32, audio: bool, ltr: bool) -> Vec<u8> {
++    media_blob_codec(mode, session_id, audio, ltr, offered_codec())
++}
++
++fn media_blob_codec(
++    mode: i64,
++    session_id: u32,
++    audio: bool,
++    ltr: bool,
++    codec: VideoCodec,
++) -> Vec<u8> {
+     let timestamp = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .map(|d| d.as_nanos() as u64)
+@@ -202,7 +328,8 @@ fn media_blob(mode: i64, session_id: u32, audio: bool, ltr: bool) -> Vec<u8> {
+         let (e, ea) = (entry(1), entry(2));
+         // Counter-intuitively, the bank tagged 100 is the one the host
+         // answers with HEVC 4:4:4 and 123 yields H.264; offering both lets
+-        // the host pick HEVC.
++        // the host pick HEVC, so a device that cannot decode 4:4:4 in
++        // hardware has to leave the 100 bank out.
+         let bank_123 = Pb::default()
+             .int(1, 123)
+             .bytes(2, &e)
+@@ -217,12 +344,18 @@ fn media_blob(mode: i64, session_id: u32, audio: bool, ltr: bool) -> Vec<u8> {
+         // Field 2 is allowRTCPFB and 7 ltrpEnabled. The reference clears
+         // both with LTR off; we keep RTCP feedback allowed so NACKs and
+         // keyframe requests are unaffected and only LTR varies.
+-        let d = Pb::default()
++        let mut d = Pb::default()
+             .int(1, session_id as u64)
+             .int(2, 1)
+-            .bytes(3, &bank_123)
+-            .bytes(3, &bank_100)
+-            .int(6, TILES_PER_FRAME)
++            .bytes(3, &bank_123);
++        if codec == VideoCodec::Hevc {
++            d = d.bytes(3, &bank_100);
++        }
++        // One tile with H.264: the reference offers that bank alone with a
++        // single tile, and the strip layout carries per-unit decoding order
++        // numbers this client does not read.
++        let d = d
++            .int(6, if codec == VideoCodec::H264 { 1 } else { TILES_PER_FRAME })
+             .int(7, ltr as u64)
+             .int(8, 63)
+             .int(9, 1)
+@@ -568,4 +701,39 @@ mod tests {
+         let PbValue::Bytes(desc) = desc else { panic!() };
+         assert_eq!(desc, &want[..]);
+     }
++
++    /// The basis of the whole fallback: leave the 100 bank out and the host has
++    /// nothing to answer with but H.264, offered as one tile because a single
++    /// strip has no per-tile decode order for the client to recombine.
++    #[test]
++    fn h264_offer_names_one_bank_and_one_tile() {
++        let blob = media_blob_codec(MODE_VIDEO, 5, false, true, VideoCodec::H264);
++        let (_, desc) = PbReader::new(&blob).find(|(f, _)| *f == 5).unwrap();
++        let PbValue::Bytes(desc) = desc else { panic!() };
++        let mut banks = Vec::new();
++        let mut tiles = 0u64;
++        for (f, v) in PbReader::new(desc) {
++            if f == 3 {
++                let PbValue::Bytes(bank) = v else { panic!() };
++                let pt = PbReader::new(bank).find(|(f, _)| *f == 1).map(|(_, v)| match v {
++                    PbValue::Int(i) => i,
++                    _ => panic!("payload type is not an int"),
++                });
++                banks.push(pt);
++            }
++            if f == 6 {
++                let PbValue::Int(t) = v else { panic!() };
++                tiles = t;
++            }
++        }
++        assert_eq!(banks, vec![Some(123u64)], "only the H.264 bank is offered");
++        assert_eq!(tiles, 1);
++        // LTR stays offered so NACK and FIR behaviour matches the HEVC stream.
++        assert!(PbReader::new(desc).any(|(f, v)| f == 7 && matches!(v, PbValue::Int(1))));
++        assert_eq!(
++            initial_tiles(),
++            TILES_PER_FRAME as u32,
++            "the default choice still expects a tiled HEVC frame"
++        );
++    }
+ }
+diff --git a/src/rtp/assembler.rs b/src/rtp/assembler.rs
+index 8a8aa5e..84ee48f 100644
+--- a/src/rtp/assembler.rs
++++ b/src/rtp/assembler.rs
+@@ -1,5 +1,10 @@
+ //! Groups RTP packets into access units and maps SSRCs to screen tiles.
+ //!
++//! Which depayloader a group uses comes from its packet's payload type: the
++//! host answers an HEVC offer on type 100 with four tiles per frame and an
++//! H.264 offer on 123 with one whole picture per SSRC, so the two differ
++//! exactly where ordering and integrity are decided.
++//!
+ //! The host splits each frame into N horizontal tiles, each its own SSRC
+ //! with consecutive SSRC values; the lowest SSRC is the top tile. After a
+ //! re-negotiation (e.g. a resize) a fresh group of SSRCs appears and the old
+@@ -14,7 +19,8 @@
+ use std::collections::{HashMap, HashSet, VecDeque};
+ use std::time::{Duration, Instant};
+ 
+-use super::hevc;
++use crate::proto::offers::VideoCodec;
++use super::{h264, hevc};
+ use super::srtp::RtpPacket;
+ 
+ /// How often the receiver should call [`Assembler::evict`] (and retry
+@@ -45,6 +51,9 @@ const BACKLOG_MAX: usize = 4096;
+ /// One frame's worth of NAL units for one tile.
+ pub struct AccessUnit {
+     pub ssrc: u32,
++    /// The bank these packets came from, so the decode side can pick its
++    /// depayloading semantics and codec without re-reading the payload.
++    pub codec: VideoCodec,
+     pub nalus: Vec<Vec<u8>>,
+     pub donl: Option<u16>,
+     /// False if packets were lost; the NAL units that arrived whole are
+@@ -163,6 +172,7 @@ pub struct HoldStats {
+ 
+ struct Group {
+     packets: Vec<(u16, bool, Vec<u8>)>,
++    codec: VideoCodec,
+     started: Instant,
+     last_at: Instant,
+     /// Earliest and latest sequence numbers, in wrapping order.
+@@ -177,8 +187,8 @@ struct Group {
+ }
+ 
+ impl Group {
+-    fn new(now: Instant) -> Self {
+-        Self { packets: Vec::new(), started: now, last_at: now, first: 0, last: 0, marker: None, donl: None, held: false }
++    fn new(now: Instant, codec: VideoCodec) -> Self {
++        Self { packets: Vec::new(), codec, started: now, last_at: now, first: 0, last: 0, marker: None, donl: None, held: false }
+     }
+ 
+     fn insert(&mut self, seq: u16, marker: bool, payload: Vec<u8>, now: Instant) {
+@@ -188,7 +198,13 @@ impl Group {
+         }
+         if earliest {
+             self.first = seq;
+-            self.donl = hevc::first_donl(&[(seq, payload.as_slice())]);
++            // Only the HEVC bank carries a DONL; reading one out of an H.264
++            // payload would order pictures by their slice data.
++            self.donl = if self.codec == VideoCodec::Hevc {
++                hevc::first_donl(&[(seq, payload.as_slice())])
++            } else {
++                None
++            };
+         }
+         if marker {
+             self.marker = Some((seq, now));
+@@ -229,15 +245,30 @@ fn before(sa: u32, a: &Group, sb: u32, b: &Group) -> bool {
+ /// before it are kept if present; if they were lost the decoder uses the
+ /// ones it has, which mid-stream on one SSRC are current (a parameter
+ /// change comes with a new SSRC group, where nothing precedes the IRAP).
+-fn whole_irap(payloads: &[(u16, &[u8])]) -> bool {
+-    let Some((_, p)) = payloads.first() else { return false };
+-    if p.len() >= 3 && hevc::nal_type(p) == hevc::NAL_FU && p[2] & 0x80 == 0 {
+-        return false;
++fn whole_irap(payloads: &[(u16, &[u8])], codec: VideoCodec) -> bool {
++    match codec {
++        VideoCodec::Hevc => {
++            let Some((_, p)) = payloads.first() else { return false };
++            if p.len() >= 3 && hevc::nal_type(p) == hevc::NAL_FU && p[2] & 0x80 == 0 {
++                return false;
++            }
++            hevc::depayload(payloads)
++                .iter()
++                .find(|n| hevc::is_slice(n))
++                .is_some_and(|n| hevc::is_irap(n) && n.len() > 2 && n[2] & 0x80 != 0)
++        }
++        // An IDR resets the buffer by definition, so the H.264 rule is only
++        // that the first slice in decode order is one and begins its picture.
++        VideoCodec::H264 => {
++            if !h264::starts_clean(payloads) {
++                return false;
++            }
++            h264::depayload(payloads)
++                .iter()
++                .find(|n| h264::is_slice(n))
++                .is_some_and(|n| h264::is_irap(n) && h264::starts_picture(n))
++        }
+     }
+-    hevc::depayload(payloads)
+-        .iter()
+-        .find(|n| hevc::is_slice(n))
+-        .is_some_and(|n| hevc::is_irap(n) && n.len() > 2 && n[2] & 0x80 != 0)
+ }
+ 
+ /// What to do with the first pending group in decode order.
+@@ -353,7 +384,8 @@ impl Assembler {
+             self.last_marker.remove(&pkt.ssrc);
+         }
+         self.stale.remove(&pkt.ssrc);
+-        let g = self.groups.entry(key).or_insert_with(|| Group::new(now));
++        let codec = VideoCodec::from_pt(pkt.pt).unwrap_or(VideoCodec::Hevc);
++        let g = self.groups.entry(key).or_insert_with(|| Group::new(now, codec));
+         if g.packets.iter().any(|p| p.0 == pkt.seq) {
+             return Vec::new();
+         }
+@@ -434,7 +466,7 @@ impl Assembler {
+         // An IRAP resets the shared DPB, so whatever came before it no
+         // longer matters, as long as the access unit itself is whole from
+         // its first slice.
+-        if contiguous && (starts_after_prev || whole_irap(&g.payloads())) {
++        if contiguous && (starts_after_prev || whole_irap(&g.payloads(), g.codec)) {
+             Verdict::Emit { complete: true }
+         } else if !self.hold.holding() || now >= marker_at + self.wait() {
+             Verdict::Emit { complete: false }
+@@ -484,8 +516,11 @@ impl Assembler {
+             }
+         }
+         let refs = g.payloads();
+-        let nalus = hevc::depayload(&refs);
+-        let donl = hevc::first_donl(&refs);
++        let nalus = match g.codec {
++            VideoCodec::Hevc => hevc::depayload(&refs),
++            VideoCodec::H264 => h264::depayload(&refs),
++        };
++        let donl = if g.codec == VideoCodec::Hevc { hevc::first_donl(&refs) } else { None };
+         if complete
+             && self.linked.contains(&key.0)
+             && let Some(d) = donl
+@@ -497,6 +532,7 @@ impl Assembler {
+         }
+         AccessUnit {
+             ssrc: key.0,
++            codec: g.codec,
+             nalus,
+             donl,
+             complete,
+@@ -931,6 +967,7 @@ mod tests {
+         }
+         m.stash(AccessUnit {
+             ssrc: 51,
++            codec: VideoCodec::Hevc,
+             nalus: vec![],
+             donl: None,
+             complete: true,
+@@ -1027,4 +1064,43 @@ mod tests {
+             assert_eq!(HoldMode::parse(m.name()), Some(m));
+         }
+     }
++
++    /// A packet from the H.264 bank.
++    fn avc(ssrc: u32, seq: u16, ts: u32, marker: bool, payload: Vec<u8>) -> RtpPacket {
++        let mut p = pkt(ssrc, seq, ts, marker, payload);
++        p.pt = 123;
++        p
++    }
++
++    #[test]
++    fn h264_orders_on_sequence_alone() {
++        let t0 = Instant::now();
++        let mut a = Assembler::default();
++        // An IDR in two FU-A fragments. Nothing here carries a DONL, so a
++        // number read out of the slice data would order pictures at random.
++        let f = |flags: u8| vec![0x60 | 28, flags | 5, 0x80, 0xcc];
++        assert!(a.push(avc(20, 1, 1, false, f(0x80)), t0).is_empty());
++        let au = one(a.push(avc(20, 2, 1, true, f(0x40)), t0));
++        assert!(au.complete);
++        assert_eq!(au.codec, VideoCodec::H264);
++        assert_eq!(au.donl, None);
++        assert_eq!(au.nalus, vec![vec![0x65, 0x80, 0xcc, 0x80, 0xcc]]);
++        assert_eq!(a.take_stats().donl_backwards, 0);
++
++        // The same loss handling as HEVC: a gap is held, then given up with
++        // the packets that arrived whole.
++        assert!(a.push(avc(20, 3, 2, false, vec![0x61, 0x8a, 0x11]), t0).is_empty());
++        assert!(a.push(avc(20, 5, 2, true, vec![0x61, 0x8a, 0x22]), t0).is_empty());
++        assert!(a.evict(t0 + a.wait() / 2).is_empty());
++        let au = one(a.evict(t0 + a.wait()));
++        assert!(!au.complete);
++        assert_eq!(au.nalus.len(), 2);
++
++        // A keyframe does not have to follow a known marker to be whole: an
++        // IDR that begins its picture resets the buffer behind it.
++        assert!(a.push(avc(20, 7, 3, false, f(0x80)), t0).is_empty());
++        let au = one(a.push(avc(20, 8, 3, true, f(0x40)), t0));
++        assert!(au.complete && au.codec == VideoCodec::H264);
++    }
+ }
++
+diff --git a/src/rtp/h264.rs b/src/rtp/h264.rs
+new file mode 100644
+index 0000000..3fe796f
+--- /dev/null
++++ b/src/rtp/h264.rs
+@@ -0,0 +1,312 @@
++//! Depayloads Apple's variant of RFC 6184 H.264 RTP (payload type 123).
++//!
++//! Two differences from the HEVC bank matter here. Nothing carries a DONL:
++//! the 123 stream is offered with one tile per frame, so a picture never
++//! spans SSRCs and sequence order within its own SSRC is decode order. And
++//! the parameter sets arrive once, in-band, as NAL type 18 holding an
++//! MP4 `avc1` sample description rather than as bare SPS/PPS NAL units, so
++//! an AU that missed that packet has nothing to start from.
++
++pub const NAL_NON_IDR: u8 = 1;
++pub const NAL_IDR: u8 = 5;
++pub const NAL_SPS: u8 = 7;
++pub const NAL_PPS: u8 = 8;
++/// Apple's in-band sample description: not a slice, and no H.264 decoder
++/// accepts it as one. Its `avcC` box carries the SPS and PPS.
++pub const NAL_SAMPLE_DESC: u8 = 18;
++const NAL_STAP_A: u8 = 24;
++const NAL_FU_A: u8 = 28;
++
++/// The NAL header is one byte, so the type is in the first one.
++pub fn nal_type(nal: &[u8]) -> u8 {
++    nal.first().map_or(0, |b| b & 0x1f)
++}
++
++/// An IDR with a nonzero priority: nothing before it is referenced, so it
++/// restarts the decoded picture buffer on its own.
++pub fn is_irap(nal: &[u8]) -> bool {
++    nal_type(nal) == NAL_IDR && nal.first().is_some_and(|b| b & 0x60 != 0)
++}
++
++pub fn is_param_set(nal: &[u8]) -> bool {
++    matches!(nal_type(nal), NAL_SPS | NAL_PPS | NAL_SAMPLE_DESC)
++}
++
++pub fn is_slice(nal: &[u8]) -> bool {
++    matches!(nal_type(nal), NAL_NON_IDR..=NAL_IDR)
++}
++
++/// Whether a slice begins its picture: `first_mb_in_slice` is the slice
++/// header's first syntax element, and ue(v) 0 is a single set bit.
++pub fn starts_picture(nal: &[u8]) -> bool {
++    nal.len() > 1 && nal[1] & 0x80 != 0
++}
++
++/// Whether the AU's first packet opens a NAL rather than continuing one that
++/// was lost in front of it.
++pub fn starts_clean(payloads: &[(u16, &[u8])]) -> bool {
++    let Some((_, p)) = payloads.first() else { return false };
++    if p.len() < 2 {
++        return false;
++    }
++    nal_type(p) != NAL_FU_A || p[1] & 0x80 != 0
++}
++
++/// Turns one access unit's payloads, sorted by sequence number, into NAL
++/// units. A fragmented NAL is emitted only if all of its fragments arrived
++/// back to back, so every returned NAL is intact; a sample description
++/// contributes the parameter sets inside it.
++pub fn depayload(payloads: &[(u16, &[u8])]) -> Vec<Vec<u8>> {
++    let mut out = Vec::new();
++    let mut fu: Option<(Vec<u8>, u16)> = None;
++    for &(seq, p) in payloads {
++        if p.is_empty() {
++            continue;
++        }
++        match nal_type(p) {
++            NAL_SAMPLE_DESC => out.extend(parameter_sets(p).iter().map(|s| s.to_vec())),
++            NAL_STAP_A => {
++                let mut pos = 1;
++                while pos + 2 <= p.len() {
++                    let size = u16::from_be_bytes([p[pos], p[pos + 1]]) as usize;
++                    pos += 2;
++                    if size == 0 || pos + size > p.len() {
++                        break;
++                    }
++                    out.push(p[pos..pos + size].to_vec());
++                    pos += size;
++                }
++            }
++            NAL_FU_A => {
++                if p.len() < 3 {
++                    fu = None;
++                    continue;
++                }
++                let hdr = p[1];
++                let (start, end, inner) = (hdr & 0x80 != 0, hdr & 0x40 != 0, hdr & 0x1f);
++                if start {
++                    // The indicator keeps the forbidden and priority bits; the
++                    // type comes from the fragment header.
++                    let mut nal = vec![(p[0] & 0xe0) | inner];
++                    nal.extend_from_slice(&p[2..]);
++                    fu = Some((nal, seq));
++                } else if let Some((mut nal, last)) = fu.take()
++                    && seq == last.wrapping_add(1)
++                {
++                    nal.extend_from_slice(&p[2..]);
++                    if end {
++                        out.push(nal);
++                    } else {
++                        fu = Some((nal, seq));
++                    }
++                }
++            }
++            // A fragment still open means the picture is missing whatever it
++            // was carrying; a whole NAL beside it cannot be placed.
++            NAL_NON_IDR..=23 => {
++                if fu.is_none() {
++                    out.push(p.to_vec());
++                }
++            }
++            _ => {}
++        }
++    }
++    out
++}
++
++/// The NAL units of the `avcC` box (ISO/IEC 14496-15, 5.3.3.1) inside an
++/// in-band sample description, empty if the packet isn't one or the box lies.
++///
++/// The search is for the four bytes rather than a walk of the box tree
++/// because the host sends the sample description with its `avc1`/`avc3`
++/// header ahead of the box, and the SPS/PPS are the only length-prefixed
++/// units in it.
++pub fn parameter_sets(payload: &[u8]) -> Vec<&[u8]> {
++    let mut out = Vec::new();
++    let Some(at) = payload.windows(4).position(|w| w == b"avcC").filter(|&i| i >= 4) else {
++        return out;
++    };
++    let size =
++        u32::from_be_bytes([payload[at - 4], payload[at - 3], payload[at - 2], payload[at - 1]]) as usize;
++    // A box that claims to run past the packet is either unsized or wrong;
++    // reading to the end is what the reference does.
++    let end = if size < 8 { payload.len() } else { (at - 4 + size).min(payload.len()) };
++    // configurationVersion, profile, compatibility, level, lengthSizeMinusOne.
++    let mut pos = at + 4 + 5;
++    if pos >= end {
++        return out;
++    }
++    let sps = (payload[pos] & 0x1f) as usize;
++    pos += 1;
++    if !read_sets(payload, end, &mut pos, sps, &mut out) || pos >= end {
++        return out;
++    }
++    let pps = payload[pos] as usize;
++    pos += 1;
++    read_sets(payload, end, &mut pos, pps, &mut out);
++    out
++}
++
++fn read_sets<'a>(
++    payload: &'a [u8],
++    end: usize,
++    pos: &mut usize,
++    count: usize,
++    out: &mut Vec<&'a [u8]>,
++) -> bool {
++    for _ in 0..count {
++        if *pos + 2 > end {
++            return false;
++        }
++        let len = u16::from_be_bytes([payload[*pos], payload[*pos + 1]]) as usize;
++        *pos += 2;
++        if len == 0 || *pos + len > end {
++            return false;
++        }
++        out.push(&payload[*pos..*pos + len]);
++        *pos += len;
++    }
++    true
++}
++
++fn bit(nal: &[u8], i: u32) -> Option<u8> {
++    let b = *nal.get((i / 8) as usize)?;
++    Some((b >> (7 - i % 8)) & 1)
++}
++
++/// Unsigned Exp-Golomb coded value at bit offset `start` from the start of
++/// `nal`, which carries the NAL header as its first byte.
++fn read_ue(nal: &[u8], start: u32) -> Option<u32> {
++    let mut i = start;
++    let mut zeros = 0u32;
++    while bit(nal, i)? == 0 {
++        zeros += 1;
++        i += 1;
++        if zeros > 16 {
++            return None;
++        }
++    }
++    i += 1;
++    let mut v = 0u32;
++    for _ in 0..zeros {
++        v = (v << 1) | u32::from(bit(nal, i)?);
++        i += 1;
++    }
++    Some((1 << zeros) - 1 + v)
++}
++
++/// `pic_parameter_set_id`, the first syntax element of a PPS. Apple sends a
++/// single set (id 0), but keying the saved sets by it keeps a host that sends
++/// several from overwriting the wrong one.
++pub fn pps_id(nal: &[u8]) -> Option<u32> {
++    nal.first().filter(|_| nal_type(nal) == NAL_PPS)?;
++    read_ue(nal, 8)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sps() -> Vec<u8> {
++        vec![0x67, 0x64, 0x00, 0x33]
++    }
++
++    fn pps() -> Vec<u8> {
++        vec![0x68, 0x8e, 0xe0, 0x40]
++    }
++
++    /// A sample description as the host sends it: the NAL header, then the
++    /// `avcC` box holding the two parameter sets.
++    fn sample_description() -> Vec<u8> {
++        let mut record = vec![1, 0x64, 0x00, 0x33, 0xff, 0xe1];
++        record.extend_from_slice(&(sps().len() as u16).to_be_bytes());
++        record.extend_from_slice(&sps());
++        record.push(0x01);
++        record.extend_from_slice(&(pps().len() as u16).to_be_bytes());
++        record.extend_from_slice(&pps());
++        let mut nal = vec![0x60 | NAL_SAMPLE_DESC, 0, 0, 0];
++        nal.extend_from_slice(&((record.len() + 8) as u32).to_be_bytes());
++        nal.extend_from_slice(b"avcC");
++        nal.extend_from_slice(&record);
++        nal
++    }
++
++    /// An FU-A fragment of an IDR with `first` setting first_mb_in_slice.
++    fn idr_fu(flags: u8) -> Vec<u8> {
++        vec![0x60 | NAL_FU_A, flags | NAL_IDR, 0x80, 0xaa]
++    }
++
++    #[test]
++    fn depayload_variants() {
++        let desc = sample_description();
++        let (f1, f2, f3) = (idr_fu(0x80), idr_fu(0x00), idr_fu(0x40));
++        let single = vec![0x21, 0x8a, 0xbb];
++        let stap = {
++            let mut v = vec![NAL_STAP_A];
++            for nal in [sps(), pps()] {
++                v.extend_from_slice(&(nal.len() as u16).to_be_bytes());
++                v.extend_from_slice(&nal);
++            }
++            v
++        };
++        let pkts: Vec<(u16, &[u8])> =
++            vec![(10, &desc), (11, &f1), (12, &f2), (13, &f3), (14, &single), (15, &stap)];
++        let nals = depayload(&pkts);
++        assert_eq!(nals.len(), 6);
++        // The sample description contributes its two sets, not itself.
++        assert_eq!(nals[0], sps());
++        assert_eq!(nals[1], pps());
++        // Three fragments become one IDR, keeping the indicator's priority.
++        assert_eq!(nals[2], vec![0x60 | NAL_IDR, 0x80, 0xaa, 0x80, 0xaa, 0x80, 0xaa]);
++        assert!(is_irap(&nals[2]) && starts_picture(&nals[2]));
++        // A whole NAL passes through untouched: no DONL to strip.
++        assert_eq!(nals[3], single);
++        assert_eq!(nals[4], sps());
++        assert_eq!(nals[5], pps());
++        assert!(is_param_set(&desc));
++        assert!(!is_slice(&desc));
++        assert!(starts_clean(&pkts));
++
++        // A missing middle fragment drops the NAL it belonged to.
++        let gap: Vec<(u16, &[u8])> = vec![(11, &f1), (13, &f3)];
++        assert!(depayload(&gap).is_empty());
++        // A continuation with nothing before it is dropped too.
++        let mid: Vec<(u16, &[u8])> = vec![(12, &f2), (13, &single)];
++        assert_eq!(depayload(&mid), vec![single]);
++        assert!(!starts_clean(&[(12u16, f2.as_slice())]));
++    }
++
++    #[test]
++    fn reads_parameter_sets_from_the_sample_description() {
++        let desc = sample_description();
++        assert_eq!(parameter_sets(&desc), vec![sps().as_slice(), pps().as_slice()]);
++        // Cut where the second length prefix should end, and only the SPS is
++        // whole enough to keep.
++        let short = &desc[..desc.len() - 6];
++        assert_eq!(parameter_sets(short), vec![sps().as_slice()]);
++        assert!(parameter_sets(&[NAL_SAMPLE_DESC, 0, 0, 0]).is_empty());
++        assert!(parameter_sets(&[]).is_empty());
++    }
++
++    #[test]
++    fn slice_types_are_slices_and_nothing_else_is() {
++        assert!(is_slice(&[NAL_NON_IDR, 0x80]));
++        assert!(is_slice(&[NAL_IDR, 0x80]));
++        assert!(!is_slice(&[6, 0x80]), "SEI");
++        assert!(!is_slice(&[NAL_SAMPLE_DESC, 0x80]));
++        // An IDR with no priority is not a recovery point.
++        assert!(!is_irap(&[NAL_IDR, 0x80]));
++        assert!(is_irap(&[0x60 | NAL_IDR, 0x80]));
++        assert!(!starts_picture(&[0x61, 0x40]));
++    }
++
++    #[test]
++    fn pps_ids_are_read_from_the_bitstream() {
++        // The Apple PPS opens with a 1 bit: ue(v) 0.
++        assert_eq!(pps_id(&pps()), Some(0));
++        // ue(v) 8 is 0001001, then the syntax that follows it.
++        assert_eq!(pps_id(&[NAL_PPS | 0x60, 0x12, 0x00]), Some(8));
++        assert_eq!(pps_id(&sps()), None, "only a PPS has an id here");
++        assert_eq!(pps_id(&[NAL_PPS | 0x60]), None, "truncated");
++    }
++}
+diff --git a/src/rtp/mod.rs b/src/rtp/mod.rs
+index 8821956..b511109 100644
+--- a/src/rtp/mod.rs
++++ b/src/rtp/mod.rs
+@@ -1,8 +1,37 @@
+ //! Media transport: SRTP/SRTCP, RTCP feedback and receiver statistics, HEVC
+-//! depayloading and tile assembly.
++//! and H.264 depayloading and tile assembly.
+ 
+ pub mod assembler;
++pub mod h264;
+ pub mod hevc;
+ pub mod rtcp;
+ pub mod stats;
+ pub mod srtp;
++
++use crate::proto::offers::VideoCodec;
++
++/// The banks classify a NAL unit differently: HEVC counts picture types by
++/// their higher bits and puts parameter sets in their own types, H.264 keeps
++/// the slice types adjacent to the IDR and hides its parameter sets inside a
++/// sample description. These are the questions the decode side asks.
++pub fn is_slice(codec: VideoCodec, nal: &[u8]) -> bool {
++    match codec {
++        VideoCodec::Hevc => hevc::is_slice(nal),
++        VideoCodec::H264 => h264::is_slice(nal),
++    }
++}
++
++/// A unit that lets decoding restart without anything from before it.
++pub fn is_irap(codec: VideoCodec, nal: &[u8]) -> bool {
++    match codec {
++        VideoCodec::Hevc => hevc::is_irap(nal),
++        VideoCodec::H264 => h264::is_irap(nal),
++    }
++}
++
++pub fn is_param_set(codec: VideoCodec, nal: &[u8]) -> bool {
++    match codec {
++        VideoCodec::Hevc => hevc::is_param_set(nal),
++        VideoCodec::H264 => h264::is_param_set(nal),
++    }
++}
+diff --git a/src/session/media.rs b/src/session/media.rs
+index 5b0568e..c721d5d 100644
+--- a/src/session/media.rs
++++ b/src/session/media.rs
+@@ -2,7 +2,7 @@
+ 
+ use std::collections::hash_map::Entry;
+ use std::collections::{BTreeMap, HashMap};
+-use std::io::ErrorKind;
++use std::io::{ErrorKind, Write};
+ use std::net::{SocketAddrV4, UdpSocket};
+ use std::sync::Arc;
+ use std::sync::atomic::Ordering;
+@@ -12,11 +12,11 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+ 
+ use super::{AfterLoss, Event, Shared};
+ use crate::audio::Player;
+-use crate::proto::offers::{MediaOffer, SRTP_BLOB_LEN};
++use crate::proto::offers::{H264_PT, MediaOffer, SRTP_BLOB_LEN, VideoCodec, offered_codec};
+ use crate::rtp::assembler::{AccessUnit, Assembler, HoldStats, POLL_EVERY, TileMap};
+ use crate::rtp::srtp::{SrtcpReceiver, SrtcpSender, SrtpReceiver, SrtpSender};
+ use crate::rtp::stats::{ReceiverStats, VIDEO_CLOCK_HZ};
+-use crate::rtp::{hevc, rtcp};
++use crate::rtp::{self, h264, hevc, rtcp};
+ use crate::video::decoder::{self, Decoder, DecoderOptions, Picture};
+ 
+ /// Why a keyframe was requested, so the metrics can keep loss recovery
+@@ -308,6 +308,21 @@ pub(super) fn video_rx(
+     asm.set_hold_mode(shared.op().hold);
+     shared.metrics.holding.store(asm.hold_policy().holding(), Ordering::Relaxed);
+ 
++    // `PIPPIN_H264_DUMP` keeps the H.264 packets beside the frames they decode
++    // into, for offline analysis of a stall. One record per packet, big-endian:
++    // ts, ssrc, seq, marker, payload length, payload.
++    let mut dump: Option<std::fs::File> = None;
++    if let Some(path) = std::env::var_os("PIPPIN_H264_DUMP") {
++        match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
++            Ok(file) => {
++                dump = Some(file);
++                tracing::warn!("offering {}; recording packets to {path:?}", offered_codec().as_str());
++            }
++            Err(e) => tracing::warn!("PIPPIN_H264_DUMP {path:?}: {e}"),
++        }
++    }
++    let mut answered: Option<u8> = None;
++
+     while !shared.stopped() {
+         match sock.recv_from(&mut buf) {
+             Ok((n, _)) => {
+@@ -370,6 +385,28 @@ pub(super) fn video_rx(
+                             }
+                         }
+                     }
++                    if answered.is_none() {
++                        answered = Some(p.pt);
++                        let name = VideoCodec::from_pt(p.pt).map_or("an unknown codec", VideoCodec::as_str);
++                        tracing::warn!(
++                            "the host answered with payload type {} ({}), against an offer of {}",
++                            p.pt,
++                            name,
++                            offered_codec().as_str()
++                        );
++                    }
++                    if p.pt == H264_PT {
++                        if let Some(file) = dump.as_mut() {
++                            let mut rec = Vec::with_capacity(15 + p.payload.len());
++                            rec.extend_from_slice(&p.ts.to_be_bytes());
++                            rec.extend_from_slice(&p.ssrc.to_be_bytes());
++                            rec.extend_from_slice(&p.seq.to_be_bytes());
++                            rec.push(p.marker as u8);
++                            rec.extend_from_slice(&(p.payload.len() as u32).to_be_bytes());
++                            rec.extend_from_slice(&p.payload);
++                            let _ = file.write_all(&rec);
++                        }
++                    }
+                     let aus = asm.push(p, now);
+                     if !route(&mut tiles, &dec, aus) {
+                         return;
+@@ -550,19 +587,32 @@ struct ParamSets {
+ }
+ 
+ impl ParamSets {
+-    fn absorb(&mut self, nal: &[u8]) {
+-        match hevc::nal_type(nal) {
+-            hevc::NAL_VPS => self.vps = Some(nal.to_vec()),
+-            hevc::NAL_SPS => self.sps = Some(nal.to_vec()),
+-            hevc::NAL_PPS => {
+-                if let Some((tiles, wpp)) = hevc::pps_parallelism(nal) {
+-                    tracing::debug!("PPS: tiles={tiles} wavefront={wpp}");
++    fn absorb(&mut self, codec: VideoCodec, nal: &[u8]) {
++        match codec {
++            VideoCodec::Hevc => match hevc::nal_type(nal) {
++                hevc::NAL_VPS => self.vps = Some(nal.to_vec()),
++                hevc::NAL_SPS => self.sps = Some(nal.to_vec()),
++                hevc::NAL_PPS => {
++                    if let Some((tiles, wpp)) = hevc::pps_parallelism(nal) {
++                        tracing::debug!("PPS: tiles={tiles} wavefront={wpp}");
++                    }
++                    if let Some(id) = hevc::pps_id(nal) {
++                        self.pps.insert(id, nal.to_vec());
++                    }
+                 }
+-                if let Some(id) = hevc::pps_id(nal) {
+-                    self.pps.insert(id, nal.to_vec());
++                _ => {}
++            },
++            // H.264 sends its sets inside the NAL 18 sample description, once
++            // per stream; the depayloaders unpack them into these two types.
++            VideoCodec::H264 => match h264::nal_type(nal) {
++                h264::NAL_SPS => self.sps = Some(nal.to_vec()),
++                h264::NAL_PPS => {
++                    if let Some(id) = h264::pps_id(nal) {
++                        self.pps.insert(id, nal.to_vec());
++                    }
+                 }
+-            }
+-            _ => {}
++                _ => {}
++            },
+         }
+     }
+ 
+@@ -582,6 +632,10 @@ fn push_annexb(out: &mut Vec<u8>, nal: &[u8]) {
+ /// (e.g. 4:4:4 on GPUs without support); give up on it after this many
+ /// access units.
+ const HW_GRACE_AUS: u32 = 120;
++/// While holding the last good picture of an H.264 stream, ask for an IDR this
++/// often. Only a keyframe restarts decoding, the host sends one on its own
++/// every 80 s or so, and its own throttle is 500 ms, so tighter is wasted.
++const AVC_IDR_RETRY: Duration = Duration::from_millis(700);
+ /// The host sends a frame's changed tiles back to back. Decoded pictures are
+ /// held until input has been idle this long, so siblings still on the wire
+ /// or in the decoder land in the same presented frame.
+@@ -603,6 +657,12 @@ struct DecodeLoop {
+     /// and reset the DPB for all of them, so per-tile flags for the other
+     /// tiles would never clear.
+     awaiting_idr: bool,
++    /// The codec the decoder context was opened for: the two differ in how a
++    /// loss is repaired, not just in how packets are glued together.
++    codec: VideoCodec,
++    /// When the current hold on the last good picture began, so the keyframe
++    /// retry can be paced; None while pictures are being fed.
++    frozen_since: Option<Instant>,
+     pts: i64,
+     /// Tile, DONL, whether a hold recovered it, the IRAP epoch and whether
+     /// it was fed after a loss (concealed), per decoder input.
+@@ -759,34 +819,57 @@ impl DecodeLoop {
+             }
+         }
+         self.awaiting_idr = true;
++        self.frozen_since = Some(Instant::now());
+         self.origin.clear();
+         self.fed_without_output = self.decoder.backend().is_hw().then_some(0);
+     }
+ 
+     fn access_unit(&mut self, tile: usize, au: AccessUnit) {
+-        for nal in au.nalus.iter().filter(|n| hevc::is_param_set(n)) {
+-            self.params.absorb(nal);
++        if au.codec != self.codec {
++            tracing::info!(
++                "the host switched from {} to {}",
++                self.codec.as_str(),
++                au.codec.as_str()
++            );
++            self.codec = au.codec;
++            self.opts.codec = au.codec;
++            self.params = ParamSets::default();
++            self.active_sps = None;
++            self.restart(false);
++        }
++        let codec = self.codec;
++        for nal in au.nalus.iter().filter(|n| rtp::is_param_set(codec, n)) {
++            self.params.absorb(codec, nal);
+         }
+-        let conceal = self.shared.op().after_loss == AfterLoss::Conceal;
++        // `--after-loss conceal` decodes the slices that survived a loss and
++        // lets the host repaint the damaged area. That repair only exists
++        // because HEVC has refresh pictures: H.264 restarts at an IDR, and the
++        // captured stream carried one per 528 access units, so concealing here
++        // would smear the screen for most of a GOP. Hold the last good
++        // picture and force a keyframe instead, whatever the flag asked for.
++        let conceal =
++            au.codec == VideoCodec::Hevc && self.shared.op().after_loss == AfterLoss::Conceal;
+         if !conceal && self.lossy {
+             // Switched to idr during a loss: drop until the keyframe.
+             self.lossy = false;
+             self.awaiting_idr = true;
++            self.hold();
+         }
+         if !au.complete {
+             self.loss_keyframe(tile, self.epoch, KeyframeCause::Gap);
+             if !conceal {
+                 self.awaiting_idr = true;
++                self.hold();
+                 return;
+             }
+             // Concealing: decode the slices that did arrive.
+             self.lossy = true;
+         }
+-        if !au.nalus.iter().any(|n| hevc::is_slice(n)) {
++        if !au.nalus.iter().any(|n| rtp::is_slice(codec, n)) {
+             return;
+         }
+         // Part of a keyframe is not one: it doesn't restart the decoder.
+-        let irap = au.complete && au.nalus.iter().any(|n| hevc::is_irap(n));
++        let irap = au.complete && au.nalus.iter().any(|n| rtp::is_irap(codec, n));
+         let bytes: u64 = au.nalus.iter().map(|n| n.len() as u64).sum();
+         let m = &self.shared.metrics;
+         if irap {
+@@ -812,12 +895,13 @@ impl DecodeLoop {
+             }
+             self.active_sps = self.params.sps.clone();
+             self.awaiting_idr = false;
++            self.frozen_since = None;
+             self.lossy = false;
+             self.epoch += 1;
+             self.irap_follow = follow_mask(self.shared.tiles.load(Ordering::Relaxed) as usize, tile);
+             self.params.write(&mut annexb);
+         }
+-        for nal in au.nalus.iter().filter(|n| !(irap && hevc::is_param_set(n))) {
++        for nal in au.nalus.iter().filter(|n| !(irap && rtp::is_param_set(codec, n))) {
+             push_annexb(&mut annexb, nal);
+         }
+ 
+@@ -833,7 +917,7 @@ impl DecodeLoop {
+         let concealed_in_flight = self.origin.values().any(|o| o.4);
+         self.decoder.set_lenient(self.lossy || concealed_in_flight);
+         let ok = self.decoder.decode(&annexb, self.pts, &mut |p| pictures.push(p));
+-        let slices = au.nalus.iter().filter(|n| hevc::is_slice(n)).count();
++        let slices = au.nalus.iter().filter(|n| rtp::is_slice(codec, n)).count();
+         let took = started.elapsed();
+         self.stats.record(slices, pictures.len(), took);
+         self.shared.metrics.decoded(took);
+@@ -842,6 +926,7 @@ impl DecodeLoop {
+                 self.lossy = true;
+             } else {
+                 self.awaiting_idr = true;
++                self.hold();
+             }
+             // A concealed incomplete access unit failing is the same loss,
+             // already asked for.
+@@ -864,6 +949,11 @@ impl DecodeLoop {
+             let why = if silent { "produced no pictures" } else { "can't show this stream" };
+             tracing::warn!("{:?} decoder {why}; falling back", self.decoder.backend());
+             decoder::remember_broken(self.decoder.backend());
++            if au.codec == VideoCodec::Hevc && self.decoder.backend().is_hw() {
++                // A machine that cannot put 4:4:4 on screen should not be
++                // offered it again: the next connection asks for H.264.
++                crate::proto::offers::note_no_hardware_444();
++            }
+             // The old backend's pictures may have another layout than the
+             // next one's; mixed in one frame they'd make the renderer
+             // rebuild its textures mid-upload. Drop them all.
+@@ -922,6 +1012,32 @@ impl DecodeLoop {
+         let _ = self.fb.send(Feedback::Keyframe(Some(tile), cause));
+     }
+ 
++    /// The decoder is no longer being fed and the last good picture stays on
++    /// screen until a keyframe arrives. Recorded once per outage, since the
++    /// HUD already shows the state and the log wants the episode boundary.
++    fn hold(&mut self) {
++        if self.frozen_since.replace(Instant::now()).is_none() {
++            tracing::info!("holding the last frame until {} restarts it", self.codec.as_str());
++        }
++    }
++
++    /// Pace the keyframe requests while holding. The host throttles its own
++    /// replies, so asking on every wakeup only fills the log; asking never at
++    /// all leaves the screen frozen on a lost FIR.
++    fn retry_keyframe(&mut self) {
++        if !self.awaiting_idr {
++            self.frozen_since = None;
++            return;
++        }
++        if self.codec == VideoCodec::Hevc {
++            return;
++        }
++        if self.frozen_since.is_some_and(|since| since.elapsed() >= AVC_IDR_RETRY) {
++            self.frozen_since = Some(Instant::now());
++            let _ = self.fb.send(Feedback::Keyframe(None, KeyframeCause::Stall));
++        }
++    }
++
+     fn flush(&mut self, why: Flush) {
+         let Some(started) = self.batch_started.take() else { return };
+         if self.batch.is_empty() {
+@@ -965,6 +1081,7 @@ pub(super) fn decoder(shared: Arc<Shared>, rx: Receiver<DecoderMsg>, fb: Sender<
+     tracing::info!("video decoder: {:?}", decoder.backend());
+     shared.metrics.set_decoder(decoder.backend().name());
+     let hw = decoder.backend().is_hw();
++    let codec = opts.codec;
+     let mut st = DecodeLoop {
+         shared: shared.clone(),
+         opts,
+@@ -973,6 +1090,8 @@ pub(super) fn decoder(shared: Arc<Shared>, rx: Receiver<DecoderMsg>, fb: Sender<
+         params: ParamSets::default(),
+         active_sps: None,
+         awaiting_idr: true,
++        codec,
++        frozen_since: Some(Instant::now()),
+         pts: 0,
+         origin: HashMap::new(),
+         epoch: 0,
+@@ -1018,7 +1137,10 @@ pub(super) fn decoder(shared: Arc<Shared>, rx: Receiver<DecoderMsg>, fb: Sender<
+                 st.batch_started = None;
+                 st.restart(false);
+             }
+-            Err(RecvTimeoutError::Timeout) => st.flush(Flush::Idle),
++            Err(RecvTimeoutError::Timeout) => {
++                st.flush(Flush::Idle);
++                st.retry_keyframe();
++            }
+             Err(RecvTimeoutError::Disconnected) => return,
+         }
+         shared.metrics.awaiting_idr.store(st.awaiting_idr, Ordering::Relaxed);
+diff --git a/src/session/mod.rs b/src/session/mod.rs
+index 92d1ed2..a18915a 100644
+--- a/src/session/mod.rs
++++ b/src/session/mod.rs
+@@ -281,7 +281,7 @@ impl Session {
+             control: OnceLock::new(),
+             sink,
+             frames: Arc::new(FrameStore::default()),
+-            tiles: AtomicU32::new(crate::proto::offers::TILES_PER_FRAME as u32),
++            tiles: AtomicU32::new(crate::proto::offers::initial_tiles()),
+             last_video_packet: AtomicU64::new(0),
+             last_frame: AtomicU64::new(0),
+             renegotiated: AtomicU64::new(0),
+@@ -596,6 +596,7 @@ fn run(cfg: Config, display: DisplayRequest, shared: Arc<Shared>, threads: &Mute
+             kind: cfg.decoder,
+             threads: cfg.decode_threads,
+             vaapi_device: cfg.vaapi_device.clone(),
++            codec: crate::proto::offers::offered_codec(),
+         };
+         let sync = cfg.sync_tiles;
+         spawn(threads, "decoder", move || media::decoder(shared, dec_rx, fb, opts, sync));
+diff --git a/src/video/decoder.rs b/src/video/decoder.rs
+index bbf0c58..3d34d36 100644
+--- a/src/video/decoder.rs
++++ b/src/video/decoder.rs
+@@ -1,5 +1,7 @@
+-//! HEVC decoding through libavcodec, using NVDEC (CUDA) or VAAPI when
+-//! available and falling back to the software decoder.
++//! Video decoding through libavcodec, using NVDEC (CUDA) or VAAPI when
++//! available and falling back to the software decoder. The host sends HEVC
++//! 4:4:4 or H.264 4:2:0; both arrive as Annex B access units and both need
++//! the same tile and PTS handling.
+ //!
+ //! All tiles go through one decoder context: tiles are separate pictures in
+ //! one coded sequence and reference each other. Output frames are mapped
+@@ -11,6 +13,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
+ 
+ use anyhow::{Result, anyhow, bail};
+ 
++use crate::proto::offers::VideoCodec;
+ use super::ffi::{self, AVPixelFormat as PixFmt};
+ 
+ /// One image plane: `rows` rows of `stride` bytes, of which the first
+@@ -120,6 +123,9 @@ pub struct DecoderOptions {
+     pub threads: u32,
+     /// DRM render node for VAAPI; None lets FFmpeg pick.
+     pub vaapi_device: Option<String>,
++    /// Which bitstream the depayloaders produce. A session cannot mix them,
++    /// but the decoder is rebuilt when one appears to.
++    pub codec: VideoCodec,
+ }
+ 
+ impl DecoderOptions {
+@@ -277,9 +283,13 @@ impl Decoder {
+ 
+     fn open(backend: Backend, opts: &DecoderOptions) -> Result<Self> {
+         unsafe {
+-            let codec = ffi::avcodec_find_decoder(ffi::AVCodecID::AV_CODEC_ID_HEVC);
++            let id = match opts.codec {
++                VideoCodec::Hevc => ffi::AVCodecID::AV_CODEC_ID_HEVC,
++                VideoCodec::H264 => ffi::AVCodecID::AV_CODEC_ID_H264,
++            };
++            let codec = ffi::avcodec_find_decoder(id);
+             if codec.is_null() {
+-                bail!("libavcodec has no HEVC decoder");
++                bail!("libavcodec has no {} decoder", opts.codec.as_str());
+             }
+             let ctx = ffi::avcodec_alloc_context3(codec);
+             if ctx.is_null() {
+@@ -564,7 +574,12 @@ mod tests {
+     fn decode_file(path: &str, backend: Backend, threads: u32) -> Option<Decoded> {
+         let data = std::fs::read(path).unwrap();
+         let vaapi_device = std::env::var("PIPPIN_VAAPI_DEVICE").ok();
+-        let opts = DecoderOptions { kind: DecoderKind::Auto, threads, vaapi_device };
++        let opts = DecoderOptions {
++            kind: DecoderKind::Auto,
++            threads,
++            vaapi_device,
++            codec: VideoCodec::Hevc,
++        };
+         let mut d = match Decoder::open_first(&[backend], &opts) {
+             Ok(d) => d,
+             Err(e) => {
+@@ -665,7 +680,12 @@ mod tests {
+         let path = std::env::var("PIPPIN_BENCH_HEVC").expect("PIPPIN_BENCH_HEVC");
+         let aus = access_units(&std::fs::read(path).unwrap());
+         for threads in [1, 2, 3, 4, 5, 6, 8] {
+-            let opts = DecoderOptions { kind: DecoderKind::Software, threads, vaapi_device: None };
++            let opts = DecoderOptions {
++                kind: DecoderKind::Software,
++                threads,
++                vaapi_device: None,
++                codec: VideoCodec::Hevc,
++            };
+             let mut d = Decoder::new(&opts).unwrap();
+             let mut pics = 0;
+             let started = std::time::Instant::now();
