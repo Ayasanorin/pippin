@@ -154,8 +154,11 @@ jobs:
           [Desktop Entry]
           Type=Application
           Name=Pippin
+          Name[zh_CN]=Pippin 远程桌面
           GenericName=Remote Desktop
+          GenericName[zh_CN]=远程桌面
           Comment=Connect to a Mac's Screen Sharing in high-performance mode
+          Comment[zh_CN]=以高性能模式连接 Mac 的屏幕共享
           Exec=pippin --dialog --after-loss conceal --swap-ctrl-cmd
           Icon=pippin
           Terminal=false
@@ -169,6 +172,7 @@ jobs:
           install -Dm755 .github/packaging/pippin-debug debroot/usr/bin/pippin-debug
           install -Dm755 .github/packaging/hud.py debroot/usr/share/pippin/hud.py
           install -Dm644 .github/packaging/pippin-hud.desktop debroot/usr/share/applications/pippin-hud.desktop
+          install -Dm644 .github/packaging/pippin-hud-simple.desktop debroot/usr/share/applications/pippin-hud-simple.desktop
           if command -v desktop-file-validate >/dev/null; then
             desktop-file-validate debroot/usr/share/applications/*.desktop || echo "::warning::desktop-file-validate complained"
           fi
@@ -212,11 +216,20 @@ jobs:
           # updates rarely, so scoring it red would cry wolf on any still window.
           out="$(timeout 30 python3 .github/packaging/hud.py --text --stats /tmp/stats.jsonl --pid 999999 | head -8)"
           echo "$out"
-          for want in bitrate rtt loss nack fps decode frozen; do
+          for want in 码率 延迟 丢包 重传 帧率 解码 冻结; do
             grep -q "$want" <<<"$out" || { echo "::error::HUD dropped the ${want} row"; exit 1; }
           done
-          for want in "22.2 ms active" "up to 122.3 on quiet tiles" "quietest tile 5.0" "not echoed by host"; do
+          for want in "22.2 ms" "静止块最高 122.3" "最慢块 5.0" "主机未回显"; do
             grep -q "$want" <<<"$out" || { echo "::error::HUD mis-aggregates tiles: missing ${want}"; exit 1; }
+          done
+          # The compact entry point has to stay compact: a view that only re-renders two
+          # rows is what the menu item promises, and it must keep the stall warning.
+          simple="$(timeout 30 python3 .github/packaging/hud.py --text --simple --stats /tmp/stats.jsonl --pid 999999 | head -4)"
+          echo "$simple"
+          grep -q "帧率 31.8 / 60" <<<"$simple" || { echo "::error::compact view lost the frame rate"; exit 1; }
+          grep -q "码率 1.3 Mbit/s" <<<"$simple" || { echo "::error::compact view lost the bitrate"; exit 1; }
+          for absent in 抖动 冻结 内核 配置 补偿; do
+            if grep -q "$absent" <<<"$simple"; then echo "::error::compact view still carries ${absent}"; exit 1; fi
           done
           # --text never runs the overlay branch, and that is the one that shipped a crash,
           # so at least make sure it parses.

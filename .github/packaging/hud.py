@@ -17,6 +17,30 @@ import time
 
 STATES = {"ok": "#8bd5a0", "warn": "#e8c85c", "bad": "#ef7d7d", "dim": "#9aa0a8", "fg": "#dfe3e8"}
 FONT = "DejaVu Sans Mono 10"
+LABEL_FONT = None  # resolved by gui_loop(); the label column needs Chinese coverage
+
+
+def _label_font():
+    """Mono faces here carry no CJK glyphs, so ask fontconfig which family does.
+
+    Left on Pango's implicit fallback the two columns get different point sizes, and a
+    label column that shifts width as the numbers change moves the values under it.
+    """
+    for want in ("Noto Sans Mono CJK SC", "Source Han Mono SC", "Sarasa Mono SC", "WenQuanYi Zen Hei Mono"):
+        if _fc_match(want) == want:
+            return f"{want} 10"
+    zh = _fc_match("sans:lang=zh")
+    return f"{zh} 10" if zh else FONT
+
+
+def _fc_match(pattern):
+    try:
+        got = subprocess.run(["fc-match", "-f", "%{family[0]}", pattern],
+                             capture_output=True, text=True, timeout=5).stdout
+        return got.split(",")[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
 
 # socket.csv columns, after t and recvq/rcvbuf
 RX_BYTES, RX_DROPS, RX_ERRORS, RX_PACKETS, TX_BYTES, IFACE, KIND, SIGNAL, TX_RATE, RX_RATE = range(3, 13)
@@ -38,10 +62,11 @@ def f(v, nd=1):
 
 
 class Hud:
-    def __init__(self, stats_path, csv_path, pid=None):
+    def __init__(self, stats_path, csv_path, pid=None, simple=False):
         self.stats_path = stats_path
         self.csv_path = csv_path
         self.pid = pid
+        self.simple = simple
         self.off = 0
         self.rec = None
         self.net = None
@@ -126,7 +151,7 @@ class Hud:
     def rows(self):
         r = self.rec
         if r is None:
-            return [("hud", "waiting for stats...", "dim")]
+            return [("状态", "等待 pippin 写出统计数据…", "dim")]
         n = self.net
         op = r.get("op") or {}
         mbit = float(r.get("video_bytes_ps") or 0.0) * 8.0 / 1e6
@@ -148,44 +173,51 @@ class Hud:
         gap = time.time() - self.updated
         out = []
         if gap > 3:
-            out.append(("!", f"no stats for {int(gap)} s", "bad"))
+            out.append(("提醒", f"{int(gap)} 秒没有新数据", "bad"))
         out += [
-            ("session", f"{int(r.get('session_t') or 0)}s", "fg"),
-            ("bitrate", f"{f(mbit)} Mbit/s  Sum {self.mib:.0f} MiB", "fg"),
-            ("rtt", "-- not echoed by host" if rtt is None and (r.get("session_t") or 0) > 5
+            ("会话", f"{int(r.get('session_t') or 0)} 秒", "fg"),
+            ("码率", f"{f(mbit)} Mbit/s  累计 {self.mib:.0f} MiB", "fg"),
+            ("延迟", "-- 主机未回显" if rtt is None and (r.get("session_t") or 0) > 5
              else f"{f(rtt)} ms", worse(rtt, 80, 150)),
-            ("loss", f"{f(self._tile('loss_pre_pct', 'max', active=True), 2)} -> {f(loss_bad, 2)} % active tiles",
+            ("丢包", f"{f(self._tile('loss_pre_pct', 'max', active=True), 2)} -> {f(loss_bad, 2)} %（活动块）",
              worse(loss_bad, 0.5, 2.0)),
-            ("jitter", f"{f(jit_active)} ms active  up to {f(jit_all)} on quiet tiles",
-             worse(jit_active, 25, 60)),
-            ("nack", f"{f(r.get('nacks'), 0)}/s retries {f(r.get('nack_retries'), 0)}",
+            ("抖动", f"{f(jit_active)} ms  静止块最高 {f(jit_all)} ms", worse(jit_active, 25, 60)),
+            ("重传", f"{f(r.get('nacks'), 0)}/s  重试 {f(r.get('nack_retries'), 0)}",
              worse(r.get("nack_retries"), 3, 10)),
-            ("fps", f"{f(fps_best)} of {f(want, 0)} requested  quietest tile {f(fps_worst)}",
+            ("帧率", f"{f(fps_best)} / 目标 {f(want, 0)}  最慢块 {f(fps_worst)}",
              "bad" if fps_best is not None and want and fps_best < 0.6 * float(want)
              else "warn" if fps_best is not None and want and fps_best < 0.85 * float(want) else "ok"),
-            ("decode", f"{f(avg)} ms  {f(aus, 0)} aus/s  busy {f(busy, 0)}%", worse(busy, 70, 90)),
-            ("worst", f"{f(r.get('decode_worst_ms'))} ms", worse(r.get("decode_worst_ms"), 33, 80)),
-            ("frozen", f"{f(r.get('frozen_ms') or 0, 0)}/s  Sum {int(self.tot.get('frozen', 0))} ms",
+            ("解码", f"{f(avg)} ms  {f(aus, 0)} 单元/s  占用 {f(busy, 0)}%", worse(busy, 70, 90)),
+            ("最差", f"{f(r.get('decode_worst_ms'))} ms", worse(r.get("decode_worst_ms"), 33, 80)),
+            ("冻结", f"{f(r.get('frozen_ms') or 0, 0)} ms/s  累计 {int(self.tot.get('frozen', 0))} ms",
              worse(r.get("frozen_ms"), 200, 600)),
-            ("conceal", f"{int(self.tot.get('concealed', 0))} ms  pics {f(r.get('concealed_pictures'), 0)}", "dim"),
-            ("recovery", f"p50 {f(r.get('recovery_p50_ms'), 0)} max {f(r.get('recovery_max_ms'), 0)} ms",
+            ("补偿", f"{int(self.tot.get('concealed', 0))} ms  {f(r.get('concealed_pictures'), 0)} 张", "dim"),
+            ("恢复", f"中位 {f(r.get('recovery_p50_ms'), 0)} 最大 {f(r.get('recovery_max_ms'), 0)} ms",
              worse(r.get("recovery_max_ms"), 500, 1500)),
-            ("holds", f"up {f(r.get('holds_started'), 0)} gave up {int(self.tot.get('gaveup', 0))}", "dim"),
+            ("挂起", f"当前 {f(r.get('holds_started'), 0)} 已放弃 {int(self.tot.get('gaveup', 0))}", "dim"),
         ]
         if n:
             rx = self._rate(RX_BYTES)
             rxd = self._rate(RX_DROPS)
-            out.append(("nic rx", f"{f((rx or 0) * 8 / 1e6)} Mbit/s  drop {f(rxd, 1)}/s", worse(rxd, 0.1, 2.0)))
-            out.append(("kernel", f"rcvbuf {int(n[2]) / 1048576.0:.1f} MiB  Recv-Q {n[1]}", "dim"))
-            out.append(("link", self._link_text(n), "dim"))
-        out.append(("config", f"{(r.get('op') or {}).get('decoder')} canvas {r.get('canvas')}", "dim"))
+            out.append(("网卡", f"{f((rx or 0) * 8 / 1e6)} Mbit/s  丢 {f(rxd, 1)}/s", worse(rxd, 0.1, 2.0)))
+            out.append(("内核", f"缓冲 {int(n[2]) / 1048576.0:.1f} MiB  队列 {n[1]}", "dim"))
+            out.append(("链路", self._link_text(n), "dim"))
+        out.append(("配置", f"{(r.get('op') or {}).get('decoder')} 画面 {r.get('canvas')}", "dim"))
+        if self.simple:
+            # The compact view answers "is it smooth and how much bandwidth is it using",
+            # so it re-renders those two values short instead of trimming the detailed
+            # rows' text, and keeps the stall warning that would otherwise be invisible.
+            colour = {row[0]: row[2] for row in out}
+            warn = [row for row in out if row[0] == "提醒"]
+            return warn + [("帧率", f"{f(fps_best)} / {f(want, 0)}", colour.get("帧率", "fg")),
+                           ("码率", f"{f(mbit)} Mbit/s", "fg")]
         return out
 
     @staticmethod
     def _link_text(n):
         if n[KIND] == "wifi":
-            return f"{n[IFACE]} {n[TX_RATE]}/{n[RX_RATE]} MBit/s {n[SIGNAL]} dBm"
-        return f"{n[IFACE]} {n[RX_RATE] or '?'} Mb/s link"
+            return f"{n[IFACE]} {n[TX_RATE]}/{n[RX_RATE]} MBit/s 信号 {n[SIGNAL]} dBm"
+        return f"{n[IFACE]} {n[RX_RATE] or '?'} Mb/s 链路"
 
     def dead(self):
         """True once pippin is gone and no fresh stats arrived."""
@@ -261,11 +293,15 @@ def text_loop(hud, every=1.0):
 
 
 def gui_loop(hud, pos, alpha):
+    global LABEL_FONT
     import gi
 
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
     from gi.repository import Gdk, GLib, Gtk
+
+    LABEL_FONT = _label_font()
+    sys.stderr.write(f"hud: label font {LABEL_FONT}\n")
 
     css = Gtk.CssProvider()
     css.load_from_data((
@@ -332,11 +368,12 @@ def gui_loop(hud, pos, alpha):
     def tick():
         nonlocal want
         hud.poll()
-        width = max(len(k) for k, _, _ in hud.rows())
+        rows = hud.rows()
+        width = max(len(k) for k, _, _ in rows)
         label.set_markup("\n".join(
-            f'<span font_family="{FONT}" foreground="{STATES["dim"]}">{k:>{width}}</span>'
+            f'<span font_family="{LABEL_FONT}" foreground="{STATES["dim"]}">{k:>{width}}</span>'
             f'<span font_family="{FONT}" foreground="{STATES[s]}"> {v}</span>'
-            for k, v, s in hud.rows()))
+            for k, v, s in rows))
         # Filling the label resizes the window, and GTK then drops the earlier move,
         # so re-assert the position every refresh.
         if right:
@@ -368,9 +405,12 @@ def main():
     ap.add_argument("--text", action="store_true", help="print rows to stdout instead of drawing an overlay")
     ap.add_argument("--pos", default=os.environ.get("PIPPIN_HUD_POS", ""), help="window offset, like +1500+10")
     ap.add_argument("--alpha", type=float, default=float(os.environ.get("PIPPIN_HUD_ALPHA", "0.72")))
+    ap.add_argument("--simple", action="store_true",
+                    default=os.environ.get("PIPPIN_HUD_SIMPLE", "0") == "1",
+                    help="only the frame rate and bitrate rows")
     args = ap.parse_args()
 
-    hud = Hud(args.stats, args.net or "", args.pid)
+    hud = Hud(args.stats, args.net or "", args.pid, args.simple)
     if args.text:
         text_loop(hud)
     else:

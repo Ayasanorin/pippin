@@ -1,8 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Pippin (HUD)
+Name[zh_CN]=Pippin（实时 HUD）
 GenericName=Remote Desktop
+GenericName[zh_CN]=远程桌面
 Comment=Connect to a Mac's Screen Sharing with a live connection-quality overlay
+Comment[zh_CN]=连接 Mac 屏幕共享，并显示实时连接质量浮层
 Exec=pippin-debug
 Icon=pippin
 Terminal=false
