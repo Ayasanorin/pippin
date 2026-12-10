@@ -127,16 +127,19 @@ jobs:
           # Upstream keeps byte-exact tests for the 0x1c offer and for the
           # assembler's gap and hold bookkeeping, so the whole suite is the gate:
           # an unchosen HEVC session must behave exactly as it does today.
-          if ! cargo test --locked 2>&1 | tee /tmp/tests.txt \
-               | grep -qE 'test result: ok\. [4-9][0-9]* passed'; then
+          cargo test --locked 2>&1 | tee /tmp/tests.txt || true
+          passed=$(awk '/test result: ok\./ {s += $4} END {print s + 0}' /tmp/tests.txt)
+          if grep -qE 'test result: FAILED|error\[E|error: test failed' /tmp/tests.txt \
+               || [ "${passed}" -lt 100 ]; then
             tail -40 /tmp/tests.txt
-            echo "::error::the test suite did not pass with the patch applied"
+            echo "::error::the test suite did not pass with the patch applied (${passed} passed)"
             exit 1
           fi
+          echo "${passed} tests passed with the patch applied"
           grep -E 'test result' /tmp/tests.txt
           for t in h264_offer_names_one_bank_and_one_tile depayload_variants \
                    h264_orders_on_sequence_alone hold_is_given_up; do
-            grep -q "${t} \... ok" /tmp/tests.txt \
+            grep -qE "${t} \.\.\. ok" /tmp/tests.txt \
               || { echo "::error::${t} did not run"; exit 1; }
           done
           rm -f /tmp/tests.txt
