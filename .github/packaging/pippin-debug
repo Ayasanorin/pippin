@@ -29,13 +29,20 @@ chmod 700 "$dir"
 stats="$dir/stats.jsonl"
 log="$dir/session.log"
 net="$dir/socket.csv"
+
+# Set the logging environment before snapshot() runs, so env.txt records what pippin
+# actually receives instead of the caller's untouched shell.
+LOG_FROM_CALLER="${RUST_LOG:-}"
+export RUST_BACKTRACE="${RUST_BACKTRACE:-full}"
+[ -n "$LOG_FROM_CALLER" ] || export RUST_LOG="pippin=trace,wgpu=info,naga=error"
 echo "pippin-debug: bundle $dir" >&2
 
 snapshot() {
     {
         echo "date_utc=$(date -u +%FT%TZ)"
         echo "argv=$BIN ${BASE_ARGS[*]} ${EXTRA_ARGS[*]} $*"
-        echo "verbose=$VERBOSE RUST_LOG=${RUST_LOG:-<unset>}"
+        echo "verbose=$VERBOSE RUST_LOG=${RUST_LOG:-<unset>}$([ -n "$LOG_FROM_CALLER" ] || echo ' (wrapper default)')"
+        echo "RUST_BACKTRACE=${RUST_BACKTRACE}"
         echo
         echo "--- package ---"
         "$BIN" --version 2>&1 || true
@@ -194,9 +201,6 @@ trap cleanup EXIT
 snapshot
 sampler &
 samp=$!
-
-export RUST_BACKTRACE="${RUST_BACKTRACE:-full}"
-[ -n "${RUST_LOG:-}" ] || export RUST_LOG="pippin=trace,wgpu=info,naga=error"
 
 "$BIN" "${BASE_ARGS[@]}" --stats-json "$stats" "${EXTRA_ARGS[@]}" "$VERBOSE" "$@" > >(tee "$log" >/dev/null) 2>&1 &
 pid=$!
