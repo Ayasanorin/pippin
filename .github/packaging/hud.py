@@ -297,6 +297,7 @@ def gui_loop(hud, pos, alpha):
     win.add(box)
     win.connect("destroy", Gtk.main_quit)
 
+    right = None
     mx = re.fullmatch(r"([+-]\d+)([+-]\d+)", pos or "")
     if mx:
         want = (int(mx.group(1)), int(mx.group(2)))
@@ -329,6 +330,7 @@ def gui_loop(hud, pos, alpha):
         return False
 
     def tick():
+        nonlocal want
         hud.poll()
         width = max(len(k) for k, _, _ in hud.rows())
         label.set_markup("\n".join(
@@ -337,6 +339,13 @@ def gui_loop(hud, pos, alpha):
             for k, v, s in hud.rows()))
         # Filling the label resizes the window, and GTK then drops the earlier move,
         # so re-assert the position every refresh.
+        if right:
+            # Monitor geometry and win.move() speak GDK's logical pixels, which on a scaled
+            # display are smaller than the physical ones the finished panel measures, so a
+            # fixed offset parks the overlay short of the edge. Use the width the label
+            # actually got; get_size is 0 until the window is realized, hence the fallback.
+            panel = win.get_size()[0] or 430
+            want = (right - panel - 12, 10)
         if win.get_position()[:2] != want:
             win.move(*want)
         if hud.dead():
