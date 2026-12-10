@@ -261,13 +261,23 @@ jobs:
           : > "$work/live.jsonl"
           ( while :; do tail -1 "$work/stats.jsonl" >> "$work/live.jsonl"; sleep 1; done ) &
           feeder=$!
+          # A fresh runner has no fontconfig cache, and the HUD asks fontconfig which family
+          # covers Chinese before it maps anything. That build takes tens of seconds there, so
+          # warm it here and wait for the windows instead of assuming a startup time.
+          fc-cache -f > /dev/null 2>&1 || true
+          fc-match -f '%{family[0]}' "Noto Sans Mono CJK SC" > /dev/null 2>&1 || true
           python3 "$HUD" --stats "$work/live.jsonl" > "$work/hud.log" 2>&1 &
           hud=$!
-          sleep 3
+          panel=""
+          grip=""
+          for i in $(seq 1 90); do
+              panel=$(xdotool search --name "^pippin-hud-${hud}$" | head -1) || true
+              grip=$(xdotool search --name "^pippin-hud-${hud}-grip$" | head -1) || true
+              [ -n "$panel" ] && [ -n "$grip" ] && break
+              sleep 1
+          done
           fail() { echo "::error::$1"; sed 's/^/  hud: /' "$work/hud.log"; kill "$hud" "$feeder" 2>/dev/null; exit 1; }
           rect() { xdotool getwindowgeometry --shell "$1" | awk -F= '/^X=/{x=$2} /^Y=/{y=$2} /^WIDTH=/{w=$2} /^HEIGHT=/{h=$2} END{print x, y, w, h}'; }
-          panel=$(xdotool search --name "^pippin-hud-${hud}$" | head -1) || true
-          grip=$(xdotool search --name "^pippin-hud-${hud}-grip$" | head -1) || true
           [ -n "${panel:-}" ] || fail "the overlay window never mapped"
           [ -n "${grip:-}" ] || fail "the handle window never mapped"
           [ "$panel" != "$grip" ] || fail "the handle shares the panel's name, so click-through would hit it"
@@ -312,7 +322,7 @@ jobs:
           echo "HUD handle checks passed"
           rm -rf "$work"
           GUITEST
-          timeout 180 xvfb-run -a -s "-screen 0 1920x1080x24" bash /tmp/guitest.sh
+          timeout 420 xvfb-run -a -s "-screen 0 1920x1080x24" bash /tmp/guitest.sh
 
       - name: Check the debug launcher handles a panic
         run: |
