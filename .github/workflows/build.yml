@@ -241,6 +241,79 @@ jobs:
           # so at least make sure it parses.
           python3 -m py_compile .github/packaging/hud.py
 
+      - name: Check the HUD handle toggles and drags
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends xvfb xdotool x11-utils \
+            gir1.2-gtk-3.0 python3-gi libxext6 > /dev/null
+          # The overlay is click-through, so its own handle is the only thing a user can
+          # click: it has to fold on a press-and-release, move on a drag, and never swallow
+          # the click underneath. Xvfb has no window manager and no scaling, which is the
+          # harder of the two cases for the placement maths.
+          cat > /tmp/guitest.sh <<'GUITEST'
+          #!/bin/bash
+          set -uo pipefail
+          HUD=.github/packaging/hud.py
+          work=$(mktemp -d)
+          pos="$HOME/.local/state/pippin/hud-pos"
+          rm -f "$pos"
+          echo '{"session_t":1.0,"dt":1.0,"op":{"fps":60,"decoder":"software"},"canvas":[1920,1080],"video_bytes_ps":1550000.0,"tiles":[{"loss_pct":0.05,"loss_pre_pct":1.2,"jitter_ms":3.1,"fps":59.8}],"nacks":3,"decode_aus":41,"decode_avg_ms":7.4,"decode_worst_ms":28,"rtt_ms":21}' > "$work/stats.jsonl"
+          : > "$work/live.jsonl"
+          ( while :; do tail -1 "$work/stats.jsonl" >> "$work/live.jsonl"; sleep 1; done ) &
+          feeder=$!
+          python3 "$HUD" --stats "$work/live.jsonl" > "$work/hud.log" 2>&1 &
+          hud=$!
+          sleep 3
+          fail() { echo "::error::$1"; sed 's/^/  hud: /' "$work/hud.log"; kill "$hud" "$feeder" 2>/dev/null; exit 1; }
+          rect() { xdotool getwindowgeometry --shell "$1" | awk -F= '/^X=/{x=$2} /^Y=/{y=$2} /^WIDTH=/{w=$2} /^HEIGHT=/{h=$2} END{print x, y, w, h}'; }
+          panel=$(xdotool search --name "^pippin-hud-${hud}$" | head -1) || true
+          grip=$(xdotool search --name "^pippin-hud-${hud}-grip$" | head -1) || true
+          [ -n "${panel:-}" ] || fail "the overlay window never mapped"
+          [ -n "${grip:-}" ] || fail "the handle window never mapped"
+          [ "$panel" != "$grip" ] || fail "the handle shares the panel's name, so click-through would hit it"
+          echo "panel=$(rect "$panel") grip=$(rect "$grip")"
+          read -r gx gy gw gh <<<"$(rect "$grip")"
+          read -r px py pw ph <<<"$(rect "$panel")"
+          [ "$pw" -gt 150 ] || fail "the panel is only ${pw}px wide in the full view"
+          xdotool mousemove $((gx + gw / 2)) $((gy + gh / 2))
+          xdotool click 1
+          sleep 1.5
+          read -r cx cy cw ch <<<"$(rect "$panel")"
+          [ "$cw" -lt "$pw" ] || fail "clicking the handle did not shrink the panel (${pw} -> ${cw})"
+          grep -q "switched to the compact view" "$work/hud.log" || fail "no compact log line"
+          read -r nx ny nw2 nh <<<"$(rect "$grip")"
+          [ "$nx" = "$gx" ] && [ "$ny" = "$gy" ] || fail "the handle jumped when clicked ($gx,$gy -> $nx,$ny)"
+          xdotool click 1
+          sleep 1.5
+          read -r ex ey ew eh <<<"$(rect "$panel")"
+          [ "$ew" -gt "$cw" ] || fail "the second click did not expand the panel (${cw} -> ${ew})"
+          xdotool mousemove $((gx + gw / 2)) $((gy + gh / 2))
+          xdotool mousedown 1
+          for i in 1 2 3 4; do xdotool mousemove $((gx - i * 120)) $((gy + i * 60)); sleep 0.2; done
+          xdotool mouseup 1
+          sleep 1.5
+          read -r dx dy dw dh <<<"$(rect "$grip")"
+          [ "$dx" -lt "$gx" ] || fail "dragging the handle did not move it ($gx -> $dx)"
+          grep -q "handle at" "$work/hud.log" || fail "the drag was not treated as a drag"
+          [ -f "$pos" ] || fail "the dragged spot was not remembered"
+          read -r rx ry <<<"$(cat "$pos")"
+          [ "$rx" -eq "$dx" ] || fail "remembered x=$rx but the handle sits at $dx"
+          read -r qx qy qw qh <<<"$(rect "$panel")"
+          [ $((qx + qw)) -le "$dx" ] || fail "the panel overlaps the handle ($qx+$qw vs $dx)"
+          [ "$qx" -ge 0 ] && [ "$((qy + qh))" -le 1080 ] || fail "the panel ran off screen ($qx,$qy ${qw}x${qh})"
+          before=$(grep -c "switched to" "$work/hud.log")
+          xdotool mousemove $((qx + qw / 2)) $((qy + qh / 2))
+          xdotool click 1
+          sleep 1.5
+          read -r sx sy sw sh <<<"$(rect "$panel")"
+          [ "$(grep -c "switched to" "$work/hud.log")" = "$before" ] || fail "the panel took a click it should pass through"
+          [ "$sw" = "$qw" ] && [ "$sx" = "$qx" ] || fail "the panel moved when clicked in the middle"
+          kill "$hud" "$feeder" 2>/dev/null
+          echo "HUD handle checks passed"
+          rm -rf "$work"
+          GUITEST
+          timeout 180 xvfb-run -a -s "-screen 0 1920x1080x24" bash /tmp/guitest.sh
+
       - name: Check the debug launcher handles a panic
         run: |
           set -euo pipefail

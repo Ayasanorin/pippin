@@ -5,6 +5,10 @@ Reads only the per-second file that pippin itself writes with --stats-json, so i
 works against an unmodified upstream build. Every counter in that file is an
 interval delta (metrics.rs swaps each atomic to 0 per line), so session totals are
 summed here.
+
+The panel itself is shaped away from the input, so it cannot swallow clicks meant for
+the desktop below it. The handle beside it is the one clickable part: press it to fold
+the panel down to two rows, drag it to move the whole overlay somewhere out of the way.
 """
 import argparse
 import ctypes
@@ -313,7 +317,9 @@ def gui_loop(hud, pos, alpha):
     css = Gtk.CssProvider()
     css.load_from_data((
         ".hud { background-color: rgba(8,9,14,%.2f); border: 1px solid rgba(255,255,255,0.16);"
-        " border-radius: 6px; padding: 6px 9px; }" % alpha
+        " border-radius: 6px; padding: 6px 9px; }"
+        ".grip { background-color: rgba(8,9,14,%.2f); border: 1px solid rgba(255,255,255,0.30);"
+        " border-radius: 6px; padding: 3px 6px; }" % (alpha, alpha)
     ).encode())
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
                                            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -341,8 +347,9 @@ def gui_loop(hud, pos, alpha):
     win.connect("destroy", Gtk.main_quit)
 
     # The panel's input region is shaped away so it cannot steal clicks from the remote
-    # desktop underneath, which also means nothing on it can be clicked. The toggle lives
-    # in its own small window pinned to the screen corner, and keeps its input region.
+    # desktop underneath, which also means nothing on it can be clicked. The toggle therefore
+    # lives in its own small window that keeps its input region, and that window is draggable
+    # so it can be moved off anything the user needs to reach.
     grip = Gtk.Window(type=Gtk.WindowType.POPUP)
     grip.set_title(f"{token}-grip")
     if visual is not None:
@@ -353,14 +360,13 @@ def gui_loop(hud, pos, alpha):
     grip.set_accept_focus(False)
     grip.set_keep_above(True)
     grip.set_type_hint(Gdk.WindowTypeHint.UTILITY)
-    grip.set_size_request(24, 24)
+    grip.set_size_request(26, 26)
     grip_lbl = Gtk.Label()
     grip_lbl.set_use_markup(True)
-    grip_btn = Gtk.Button()
-    grip_btn.set_relief(Gtk.ReliefStyle.NORMAL)
-    grip_btn.set_focus_on_click(False)
-    grip_btn.add(grip_lbl)
-    grip.add(grip_btn)
+    grip_box = Gtk.EventBox()
+    grip_box.get_style_context().add_class("grip")
+    grip_box.add(grip_lbl)
+    grip.add(grip_box)
 
     def paint_grip():
         # The arrow names what the click does, not what is showing: ▴ folds the extra rows
@@ -369,26 +375,77 @@ def gui_loop(hud, pos, alpha):
             f'<span font_family="{LABEL_FONT}" foreground="{STATES["dim"]}">'
             f'{"▾" if hud.simple else "▴"}</span>')
 
-    right = None
-    mx = re.fullmatch(r"([+-]\d+)([+-]\d+)", pos or "")
-    if mx:
-        want = (int(mx.group(1)), int(mx.group(2)))
-    else:
+    # Everything below works in GDK's logical pixels: monitor geometry, move(), get_size(),
+    # get_position() and the root coordinates of pointer events all agree, even though the X
+    # server reports twice those numbers on a 2x display. Mixing the two is how the panel
+    # ends up off screen, so no window-manager number is ever used for arithmetic.
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        screen = win.get_screen()
+        edge_l = edge_t = edge_r = edge_b = 0
+        for i in range(screen.get_n_monitors()):
+            # The work area, not the monitor geometry: the panel is override-redirect, so no
+            # window manager keeps it out from under the dock, and a handle dragged into the
+            # reserved strip cannot be reached again. Both come back in logical pixels.
+            geo = screen.get_monitor_workarea(i)
+            edge_l = min(edge_l, geo.x)
+            edge_t = min(edge_t, geo.y)
+            edge_r = max(edge_r, geo.x + geo.width)
+            edge_b = max(edge_b, geo.y + geo.height)
+    if not edge_r:
+        edge_r, edge_b = 1280, 800
+
+    pos_file = os.path.join(os.environ.get("XDG_STATE_HOME")
+                            or os.path.expanduser("~/.local/state"), "pippin", "hud-pos")
+
+    def load_spot():
+        # --pos names the handle now rather than the panel, so an older offset lands a few
+        # pixels off. Without it, keep the spot the last drag left behind, else the corner.
+        mx = re.fullmatch(r"([+-]\d+)([+-]\d+)", pos or "")
+        if mx:
+            return [float(mx.group(1)), float(mx.group(2))]
         if pos:
             sys.stderr.write(f"hud: ignoring PIPPIN_HUD_POS={pos!r} (expected +X+Y)\n")
-        # Gdk.Display.get_monitors() does not exist in this GI build (it hands back an
-        # X11Display), and every menu launch lands here because PIPPIN_HUD_POS is unset.
-        # Screen monitor geometry is the older, introspectable way to find the right edge.
-        import warnings
+        try:
+            with open(pos_file, encoding="utf-8") as fh:
+                parts = fh.read().split()[:2]
+            return [float(parts[0]), float(parts[1])]
+        except (OSError, ValueError, IndexError):
+            return [edge_r - 38.0, edge_t + 10.0]
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            screen = win.get_screen()
-            right = 0
-            for i in range(screen.get_n_monitors()):
-                geo = screen.get_monitor_geometry(i)
-                right = max(right, geo.x + geo.width)
-        want = (right or 1280) - 430, 10
+    spot = load_spot()
+
+    def save_spot():
+        try:
+            os.makedirs(os.path.dirname(pos_file), exist_ok=True)
+            with open(pos_file, "w", encoding="utf-8") as fh:
+                fh.write(f"{int(spot[0])} {int(spot[1])}\n")
+        except OSError as exc:
+            sys.stderr.write(f"hud: cannot remember the handle spot ({exc})\n")
+
+    def place(pw=None, ph=None):
+        # Keep the handle inside the screens, then hang the panel to its left. The measured
+        # widths matter: a fixed guess parks the panel wherever the last layout left it.
+        gw, gh = grip.get_size()
+        spot[0] = min(max(spot[0], edge_l + 2), edge_r - (gw or 26) - 2)
+        spot[1] = min(max(spot[1], edge_t + 2), edge_b - (gh or 26) - 2)
+        x, y = int(spot[0]), int(spot[1])
+        if grip.get_position()[:2] != (x, y):
+            grip.move(x, y)
+        # Right after win.resize() the window still reports its old (or a 20x30 transient)
+        # allocation, which would defeat the clamps below, so tick() hands over the size it
+        # just asked for. A drag only needs the settled one and gets that.
+        panel = pw if pw else win.get_size()[0] or 430
+        tall = ph if ph else win.get_size()[1] or 354
+        px = min(max(x - panel - 6, edge_l + 2), edge_r - panel - 2)
+        # The handle may sit low enough that a panel hanging from its top runs off the screen,
+        # so the panel gets its own vertical clamp. It then stops tracking the handle exactly,
+        # which is the lesser of the two problems.
+        py = min(y, max(edge_t, edge_b - tall))
+        if win.get_position()[:2] != (int(px), int(py)):
+            win.move(int(px), int(py))
 
     def apply_shape():
         if os.environ.get("PIPPIN_HUD_CLICKTHROUGH", "1") == "0":
@@ -402,7 +459,6 @@ def gui_loop(hud, pos, alpha):
         return False
 
     def tick():
-        nonlocal want
         hud.poll()
         rows = hud.rows()
         width = max(len(k) for k, _, _ in rows)
@@ -415,38 +471,59 @@ def gui_loop(hud, pos, alpha):
         # 20/14 are the .hud padding (9/6) plus its 1px border, doubled.
         nat = label.get_preferred_size()[1]
         win.resize(nat.width + 20, nat.height + 14)
-        # Filling the label resizes the window, and GTK then drops the earlier move,
-        # so re-assert the position every refresh.
-        gw = grip.get_size()[0] or 24
-        if right:
-            # Monitor geometry and win.move() speak GDK's logical pixels, which on a scaled
-            # display are smaller than the physical ones the finished panel measures, so a
-            # fixed offset parks the overlay short of the edge. Use the width the label
-            # actually got; get_size is 0 until the window is realized, hence the fallback.
-            panel = win.get_size()[0] or 430
-            at = (right - gw - 12, 10)
-            want = (at[0] - panel - 6, 10)
-        else:
-            at = (want[0] - gw - 6, want[1])
-        # The handle keeps a corner of its own: anchoring it to the panel's edge would make
-        # it jump sideways on every toggle, and the second click would miss it.
-        if grip.get_position()[:2] != at:
-            grip.move(*at)
-        if win.get_position()[:2] != want:
-            win.move(*want)
+        # Filling the label resizes the window, and GTK then drops the earlier move, so
+        # re-assert the handle's spot on every refresh.
+        place(nat.width + 20, nat.height + 14)
         if hud.dead():
             Gtk.main_quit()
             return False
         return True
 
-    def on_click(*_a):
-        hud.simple = not hud.simple
-        paint_grip()
-        tick()
-        sys.stderr.write(f"hud: switched to the {'compact' if hud.simple else 'full'} view\n")
-        return False
+    # The panel's input region is shaped away, which leaves the handle as the only part of the
+    # overlay able to cover a click the remote desktop needs. Dragging it out of the way is
+    # therefore the point of having one; a press and release without movement toggles the view.
+    drag = []
 
-    grip_btn.connect("clicked", on_click)
+    def on_press(_w, ev):
+        if ev.button != 1:
+            return False
+        drag[:] = [ev.x_root, ev.y_root, spot[0], spot[1], False]
+        return True
+
+    def on_motion(_w, ev):
+        if not drag:
+            return False
+        dx = ev.x_root - drag[0]
+        dy = ev.y_root - drag[1]
+        if abs(dx) + abs(dy) > 3:
+            drag[4] = True
+        if drag[4]:
+            # Follow the pointer exactly, so a drag that reaches off-screen clamps at the
+            # edge instead of losing the offset and jumping back when it returns.
+            spot[0], spot[1] = drag[2] + dx, drag[3] + dy
+            place()
+        return True
+
+    def on_release(_w, ev):
+        if not drag:
+            return False
+        moved = drag[4]
+        del drag[:]
+        if moved:
+            save_spot()
+            sys.stderr.write(f"hud: handle at {int(spot[0])},{int(spot[1])}\n")
+        else:
+            hud.simple = not hud.simple
+            paint_grip()
+            tick()
+            sys.stderr.write(f"hud: switched to the {'compact' if hud.simple else 'full'} view\n")
+        return True
+
+    grip.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                    | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_MOTION_MASK)
+    grip.connect("button-press-event", on_press)
+    grip.connect("motion-notify-event", on_motion)
+    grip.connect("button-release-event", on_release)
     win.show_all()
     grip.show_all()
     paint_grip()
@@ -462,7 +539,8 @@ def main():
     ap.add_argument("--net", help="per-second socket samples written by pippin-debug")
     ap.add_argument("--pid", type=int, help="exit once this pippin pid is gone")
     ap.add_argument("--text", action="store_true", help="print rows to stdout instead of drawing an overlay")
-    ap.add_argument("--pos", default=os.environ.get("PIPPIN_HUD_POS", ""), help="window offset, like +1500+10")
+    ap.add_argument("--pos", default=os.environ.get("PIPPIN_HUD_POS", ""),
+                    help="handle corner offset, like +1230+10 (default: where it was dragged last)")
     ap.add_argument("--alpha", type=float, default=float(os.environ.get("PIPPIN_HUD_ALPHA", "0.72")))
     ap.add_argument("--simple", action="store_true",
                     default=os.environ.get("PIPPIN_HUD_SIMPLE", "0") == "1",
