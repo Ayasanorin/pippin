@@ -1,0 +1,122 @@
+name: Build pippin .deb
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DEB_FILE: pippin_amd64.deb
+
+jobs:
+  deb:
+    name: amd64 .deb (ubuntu-24.04 / noble)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Enable multiverse
+        run: |
+          set -euo pipefail
+          sudo add-apt-repository -y multiverse || true
+          sudo apt-get update
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y \
+            build-essential pkg-config clang libclang-dev \
+            libavcodec-dev libavutil-dev libasound2-dev libfdk-aac2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fall back to a newer toolchain if stable is too old
+        run: |
+          set -euo pipefail
+          want="$(sed -n 's/^rust-version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          want="${want:-0}"
+          have="$(rustc -V | awk '{print $2}' | cut -d- -f1)"
+          echo "Cargo.toml rust-version=${want}, installed rustc=${have}"
+          oldest="$(printf '%s\n%s\n' "${want}" "${have}" | sort -V | head -1)"
+          if [ "${oldest}" != "${want}" ]; then
+            echo "stable is older than rust-version, falling back to nightly"
+            rustup toolchain install nightly --profile minimal
+            rustup default nightly
+          fi
+          rustc -V
+          cargo -V
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          ls -l target/release/pippin
+          echo "--- runtime library closure ---"
+          ldd target/release/pippin | sort
+
+      - name: Package .deb
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          summary="$(sed -n 's/^description[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          [ -n "${version}" ] || version="0.0.0"
+          [ -n "${summary}" ] || summary="Linux client for macOS high-performance Screen Sharing"
+
+          rm -rf debroot
+          install -Dm755 target/release/pippin debroot/usr/bin/pippin
+          if [ -f assets/pippin.svg ]; then
+            install -Dm644 assets/pippin.svg debroot/usr/share/icons/hicolor/scalable/apps/pippin.svg
+          fi
+          install -d debroot/usr/share/applications
+          cat > debroot/usr/share/applications/pippin.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Pippin
+          GenericName=Remote Desktop
+          Comment=Connect to a Mac's Screen Sharing in high-performance mode
+          Exec=pippin --dialog --after-loss conceal --swap-ctrl-cmd
+          Icon=pippin
+          Terminal=false
+          Categories=Network;RemoteAccess;
+          Keywords=mac;macos;screen;sharing;vnc;remote;desktop;
+          StartupWMClass=pippin
+          DESKTOP
+
+          install -d debroot/DEBIAN
+          installed_size="$(du -sx --block-size=1024 debroot | cut -f1)"
+          cat > debroot/DEBIAN/control <<CONTROL
+          Package: pippin
+          Version: ${version}
+          Architecture: amd64
+          Maintainer: GitHub Actions CI <noreply@github.com>
+          Installed-Size: ${installed_size}
+          Depends: libavcodec-extra, libasound2t64, libfdk-aac2
+          Section: net
+          Priority: optional
+          Homepage: https://github.com/jonesy827/pippin
+          Description: ${summary}
+           Native Linux client for the macOS high-performance Screen Sharing
+           protocol: HEVC video, clipboard sync, auto-resize and audio.
+          CONTROL
+
+          dpkg-deb --build --root-owner-group debroot "${DEB_FILE}"
+          ls -l "${DEB_FILE}"
+          dpkg-deb -I "${DEB_FILE}"
+          dpkg-deb -c "${DEB_FILE}"
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pippin-deb
+          path: ${{ env.DEB_FILE }}
+          if-no-files-found: error
+          retention-days: 14
