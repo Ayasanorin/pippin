@@ -128,6 +128,8 @@ jobs:
           grep -q AVC_HOLD_LIMIT src/session/media.rs
           grep -q 'fn escalate' src/session/media.rs
           grep -q 'control.reoffer()' src/session/media.rs
+          # ... and rate limited, since a re-offer restarts the decoder.
+          grep -q AVC_REOFFER_EVERY src/session/media.rs
           touch h264-receive.applied
           cargo check --locked
           # Upstream keeps byte-exact tests for the 0x1c offer and for the
