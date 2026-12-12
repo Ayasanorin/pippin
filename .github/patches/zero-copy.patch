@@ -1,0 +1,725 @@
+diff --git a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -19,6 +19,7 @@
+             "ffmpeg.h",
+             "#include <libavcodec/avcodec.h>\n\
+              #include <libavutil/hwcontext.h>\n\
++             #include <libavutil/hwcontext_drm.h>\n\
+              #include <libavutil/imgutils.h>\n\
+              #include <libavutil/pixdesc.h>\n\
+              #include <libavutil/log.h>\n",
+@@ -28,6 +29,8 @@
+         .allowlist_function("av_frame_.*")
+         .allowlist_function("av_hwdevice_.*")
+         .allowlist_function("av_hwframe_transfer_data")
++        // Handing a decoded surface to the renderer as a DMA-BUF.
++        .allowlist_function("av_hwframe_map")
+         .allowlist_function("av_buffer_.*")
+         .allowlist_function("av_new_packet")
+         .allowlist_function("av_malloc")
+@@ -40,7 +43,10 @@
+         .allowlist_type("AVHWDeviceType")
+         .allowlist_type("AVColorSpace")
+         .allowlist_type("AVColorRange")
++        .allowlist_type("AVDRM.*")
+         .allowlist_var("AV_INPUT_BUFFER_PADDING_SIZE")
++        .allowlist_var("AV_DRM_MAX_PLANES")
++        .allowlist_var("AV_HWFRAME_MAP_.*")
+         .allowlist_var("AV_CODEC_FLAG_.*")
+         .allowlist_var("AV_CODEC_FLAG2_.*")
+         .allowlist_var("FF_THREAD_.*")
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -78,6 +78,12 @@
+     /// which appears twice as large.
+     #[arg(long, default_value_t = 1.0)]
+     render_scale: f64,
++    /// Copy every decoded frame through the CPU instead of letting the GPU
++    /// sample the surface it was decoded into. Costs tens of milliseconds a
++    /// frame on a small iGPU; use it to work around a driver that exports
++    /// surfaces the renderer cannot sample.
++    #[arg(long)]
++    no_zero_copy: bool,
+     /// Hold frames with missing packets for NACK retransmissions. auto stops
+     /// holding when the host doesn't retransmit.
+     #[arg(long, value_enum, default_value_t = HoldMode::Auto)]
+@@ -198,6 +204,7 @@
+         .with_target(false)
+         .init();
+     video::decoder::set_log_level(cli.verbose > 0);
++    video::decoder::set_zero_copy(!cli.no_zero_copy);
+     proto::offers::set_codec_choice(cli.video_codec);
+ 
+     if let Some(s) = cli.scale
+diff --git a/src/session/media.rs b/src/session/media.rs
+--- a/src/session/media.rs
++++ b/src/session/media.rs
+@@ -791,29 +791,33 @@
+     aus: u32,
+     slices: u32,
+     pictures: u32,
++    /// Pictures that reached the renderer as surfaces instead of copies.
++    gpu: u32,
+     busy: Duration,
+     worst: Duration,
+ }
+ 
+ impl DecodeStats {
+     fn new() -> Self {
+-        Self { since: Instant::now(), aus: 0, slices: 0, pictures: 0, busy: Duration::ZERO, worst: Duration::ZERO }
++        Self { since: Instant::now(), aus: 0, slices: 0, pictures: 0, gpu: 0, busy: Duration::ZERO, worst: Duration::ZERO }
+     }
+ 
+-    fn record(&mut self, slices: usize, pictures: usize, took: Duration) {
++    fn record(&mut self, slices: usize, pictures: usize, gpu: u32, took: Duration) {
+         self.aus += 1;
+         self.slices += slices as u32;
+         self.pictures += pictures as u32;
++        self.gpu += gpu;
+         self.busy += took;
+         self.worst = self.worst.max(took);
+         let elapsed = self.since.elapsed();
+         if elapsed >= STATS_EVERY {
+             let secs = elapsed.as_secs_f64();
+             tracing::debug!(
+-                "decode: {:.1} AU/s, {:.1} slices/AU, {:.1} pictures/s, avg {:.1} ms, worst {:.1} ms, busy {:.0}%",
++                "decode: {:.1} AU/s, {:.1} slices/AU, {:.1} pictures/s, {:.1} surfaced/s, avg {:.1} ms, worst {:.1} ms, busy {:.0}%",
+                 self.aus as f64 / secs,
+                 self.slices as f64 / self.aus as f64,
+                 self.pictures as f64 / secs,
++                self.gpu as f64 / secs,
+                 self.busy.as_secs_f64() * 1000.0 / self.aus as f64,
+                 self.worst.as_secs_f64() * 1000.0,
+                 self.busy.as_secs_f64() / secs * 100.0,
+@@ -947,10 +951,11 @@
+         // keyframe that ended the loss was fed.
+         let concealed_in_flight = self.origin.values().any(|o| o.4);
+         self.decoder.set_lenient(self.lossy || concealed_in_flight);
++        let before = self.decoder.exported();
+         let ok = self.decoder.decode(&annexb, self.pts, &mut |p| pictures.push(p));
+         let slices = au.nalus.iter().filter(|n| rtp::is_slice(codec, n)).count();
+         let took = started.elapsed();
+-        self.stats.record(slices, pictures.len(), took);
++        self.stats.record(slices, pictures.len(), self.decoder.exported().saturating_sub(before) as u32, took);
+         self.shared.metrics.decoded(took);
+         if !ok {
+             if conceal {
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -488,7 +488,7 @@
+                     let frames = s.frames().take();
+                     let n = frames.len();
+                     for (tile, pic) in frames {
+-                        r.upload(tile, &pic);
++                        r.upload(tile, pic);
+                     }
+                     if n > 0 {
+                         tracing::trace!("uploaded {n} tiles in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+diff --git a/src/ui/render.rs b/src/ui/render.rs
+--- a/src/ui/render.rs
++++ b/src/ui/render.rs
+@@ -1,13 +1,16 @@
+ //! Draws the decoded canvas: the decoder's planes uploaded as-is (R8, Rg8
+ //! or Rgba8) and converted to RGB in a fragment shader, letterboxed into
+-//! the window.
++//! the window. A 4:2:0 picture can also reach the window as the surface it
++//! was decoded into, which the same shader samples with no copy in between.
+ 
++use std::collections::VecDeque;
++use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+ use std::sync::Arc;
+ 
+ use anyhow::{Context, Result};
+ use winit::window::Window;
+ 
+-use crate::video::decoder::{Layout, Picture, PlaneRef};
++use crate::video::decoder::{self, Layout, Picture, PlaneRef};
+ use super::controls::{Actions, Controls, View};
+ 
+ const SHADER: &str = r#"
+@@ -79,6 +82,28 @@
+     sizes: Vec<(u32, u32)>,
+     textures: Vec<wgpu::Texture>,
+     bind_group: wgpu::BindGroup,
++    /// The textures sample the decoder's own surfaces, so nothing can be
++    /// written into them and they are only good for the one picture.
++    imported: bool,
++    /// For an imported canvas: the picture whose surfaces these are. Dropping
++    /// it returns the surfaces to the driver's pool, so it goes last.
++    held: Option<Picture>,
++}
++
++/// Canvases kept behind the current one. A submitted frame may still be
++/// reading the surfaces of the picture before last, and a surface must not be
++/// handed to the decoder again while it is.
++const RETIRED: usize = 2;
++
++/// Second reference to an exported buffer: importing gives the descriptor to
++/// Vulkan, which closes it.
++fn dup_fd(fd: &OwnedFd) -> Option<OwnedFd> {
++    let raw = unsafe { libc::dup(fd.as_fd().as_raw_fd()) };
++    if raw < 0 {
++        tracing::debug!("dup of an exported surface failed: {}", std::io::Error::last_os_error());
++        return None;
++    }
++    Some(unsafe { OwnedFd::from_raw_fd(raw) })
+ }
+ 
+ /// Where the canvas lands in the window, in physical pixels.
+@@ -103,6 +128,9 @@
+     layout: wgpu::BindGroupLayout,
+     sampler: wgpu::Sampler,
+     planes: Option<Planes>,
++    /// Imported canvases a frame or two behind the current one, kept alive so
++    /// their surfaces stay out of the driver's pool.
++    retired: VecDeque<Planes>,
+     /// Canvas size announced by the host; tiles stack into this.
+     canvas: Option<(u32, u32)>,
+ }
+@@ -117,13 +145,24 @@
+             ..Default::default()
+         }))
+         .context("no GPU adapter for this window")?;
+-        tracing::info!("GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
++        let info = adapter.get_info();
++        tracing::info!("GPU: {} ({:?})", info.name, info.backend);
++        // Sampling a decoded surface where it lies needs a DMA-BUF, and only
++        // the Vulkan backend can be handed one.
++        const DMA_BUF: wgpu::Features = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
++        let imports = info.backend == wgpu::Backend::Vulkan && adapter.features().contains(DMA_BUF);
+         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+             label: Some("pippin"),
++            required_features: if imports { DMA_BUF } else { wgpu::Features::empty() },
+             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+             ..Default::default()
+         }))
+         .context("creating GPU device")?;
++        let imports = imports && device.features().contains(DMA_BUF);
++        decoder::set_dmabuf_import(imports);
++        if !imports {
++            tracing::debug!("this GPU cannot sample decoded surfaces; pictures are copied");
++        }
+ 
+         let caps = surface.get_capabilities(&adapter);
+         // An 8-bit format; float formats would be treated as linear light.
+@@ -233,6 +272,7 @@
+             layout,
+             sampler,
+             planes: None,
++            retired: VecDeque::new(),
+             canvas: None,
+         })
+     }
+@@ -250,7 +290,9 @@
+         self.canvas = Some((width, height));
+         if self.planes.as_ref().is_some_and(|p| p.width != width || p.height != height) {
+             // Recreated at the new size by the next picture.
+-            self.planes = None;
++            if let Some(p) = self.planes.take() {
++                self.retire(p);
++            }
+         }
+     }
+ 
+@@ -299,10 +341,16 @@
+                 t
+             })
+             .collect();
++        let bind_group = self.bind_planes(&textures);
++        Planes { width, height, layout, sizes, textures, bind_group, imported: false, held: None }
++    }
++
++    /// Bind group over plane textures: Y, U and V bound to the planes holding
++    /// them, one plane bound to several components when it carries both.
++    fn bind_planes(&self, textures: &[wgpu::Texture]) -> wgpu::BindGroup {
+         let views: Vec<_> = textures.iter().map(|t| t.create_view(&Default::default())).collect();
+-        // Y, U, V bindings: a plane holding several components is bound to each.
+         let view = |b: usize| wgpu::BindingResource::TextureView(&views[b.min(views.len() - 1)]);
+-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
++        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+             label: Some("planes"),
+             layout: &self.layout,
+             entries: &[
+@@ -311,15 +359,145 @@
+                 wgpu::BindGroupEntry { binding: 2, resource: view(2) },
+                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+             ],
+-        });
+-        Planes { width, height, layout, sizes, textures, bind_group }
++        })
++    }
++
++    /// Keeps a canvas around a few pictures after it stops being drawn: the
++    /// GPU can still be sampling the surfaces it points at.
++    fn retire(&mut self, planes: Planes) {
++        // The picture is only read here to say whose surfaces are going back;
++        // what matters is that it goes at the same time as their textures.
++        tracing::trace!(
++            "canvas {}x{} of picture {} retired",
++            planes.width,
++            planes.height,
++            planes.held.as_ref().map_or(-1, |p| p.pts)
++        );
++        self.retired.push_back(planes);
++        while self.retired.len() > RETIRED {
++            self.retired.pop_front();
++        }
++    }
++
++    /// One plane of a decoded surface as a texture, sampled where it lies.
++    /// `fd` is a private reference to the exported buffer: Vulkan owns it from
++    /// the call on, closing it whether or not the import works.
++    fn import_plane(&self, fd: OwnedFd, pic: &Picture, i: usize) -> Result<wgpu::Texture, wgpu::hal::DeviceError> {
++        let buf = pic.dmabuf().expect("a picture with no surface to import");
++        let p = buf.planes[i];
++        let format = match (pic.layout, i) {
++            (Layout::SemiPlanar, 1) => wgpu::TextureFormat::Rg8Unorm,
++            _ => wgpu::TextureFormat::R8Unorm,
++        };
++        let size = wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 };
++        let hal = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }
++            .ok_or(wgpu::hal::DeviceError::Unexpected)?;
++        let raw = unsafe {
++            hal.texture_from_dmabuf_fd(
++                fd,
++                &wgpu::hal::TextureDescriptor {
++                    label: Some("surface"),
++                    size,
++                    mip_level_count: 1,
++                    sample_count: 1,
++                    dimension: wgpu::TextureDimension::D2,
++                    format,
++                    usage: wgpu::TextureUses::RESOURCE,
++                    memory_flags: wgpu::hal::MemoryFlags::empty(),
++                    view_formats: vec![],
++                },
++                buf.modifier,
++                p.pitch,
++                p.offset,
++            )
++        }?;
++        Ok(unsafe {
++            self.device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
++                raw,
++                &wgpu::TextureDescriptor {
++                    label: Some("surface"),
++                    size,
++                    mip_level_count: 1,
++                    sample_count: 1,
++                    dimension: wgpu::TextureDimension::D2,
++                    format,
++                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
++                    view_formats: &[],
++                },
++                wgpu::TextureUses::UNINITIALIZED,
++            )
++        })
++    }
++
++    /// Textures sampling a picture's surfaces instead of a copy of them.
++    /// None means the driver or the layout refused, and the caller asks the
++    /// decoder for copies from the next picture on.
++    fn import_surfaces(&mut self, pic: &Picture) -> Option<Planes> {
++        let buf = pic.dmabuf()?;
++        let sizes: Vec<_> = buf.planes.iter().map(|p| (p.width, p.height)).collect();
++        let mut textures = Vec::with_capacity(sizes.len());
++        for i in 0..sizes.len() {
++            let fd = dup_fd(&buf.fd)?;
++            match self.import_plane(fd, pic, i) {
++                Ok(t) => textures.push(t),
++                Err(e) => {
++                    tracing::debug!("surface import failed: {e}");
++                    return None;
++                }
++            }
++        }
++        let bind_group = self.bind_planes(&textures);
++        Some(Planes {
++            width: pic.width,
++            height: pic.height,
++            layout: pic.layout,
++            sizes,
++            textures,
++            bind_group,
++            imported: true,
++            held: None,
++        })
+     }
+ 
+-    /// Copies one tile's picture into the canvas textures.
+-    pub fn upload(&mut self, tile: usize, pic: &Picture) {
++    /// Draws one picture: its surfaces sampled in place when it carries them,
++    /// otherwise its planes copied into the canvas textures.
++    pub fn upload(&mut self, tile: usize, pic: Picture) {
+         if pic.width == 0 || pic.height == 0 {
+             return;
+         }
++        if pic.dmabuf().is_some() {
++            if tile != 0 {
++                // Tiles stack into textures taller than any single surface, so
++                // a split canvas has nothing to sample in place.
++                if decoder::dmabuf_import() {
++                    tracing::info!("picture path: a tiled canvas is copied, not sampled");
++                }
++                decoder::set_dmabuf_import(false);
++                return;
++            }
++            if self.canvas.is_some_and(|(w, h)| w != pic.width || h != pic.height) {
++                // The host announced a canvas this picture does not fill, which
++                // lasts one frame after a resize. Keep what is drawn.
++                return;
++            }
++            if let Some(mut planes) = self.import_surfaces(&pic) {
++                // The surfaces go back to the driver's pool with the picture,
++                // so it leaves with the textures reading it.
++                planes.held = Some(pic);
++                if let Some(old) = self.planes.replace(planes) {
++                    self.retire(old);
++                }
++                return;
++            }
++            // The import was refused and this picture carries no copy to fall
++            // back on, so it is not drawn; the decoder reads the flag per
++            // picture, so copies resume with the next one.
++            if decoder::dmabuf_import() {
++                tracing::info!("picture path: surfaces refused, pictures are copied");
++            }
++            decoder::set_dmabuf_import(false);
++            return;
++        }
+         let tile = tile as u32;
+         let height = match self.canvas {
+             Some((_, h)) => h,
+@@ -327,21 +505,27 @@
+         };
+         let n = pic.layout.planes();
+         // Each plane's tiles stack to the canvas height, scaled by subsampling.
++        let src = (0..n).map(|i| pic.plane(i)).collect::<Option<Vec<_>>>();
++        let Some(src) = src else { return };
+         let tex_h = |p: PlaneRef| (height as u64 * p.height as u64).div_ceil(pic.height as u64) as u32;
+         let fits = self.planes.as_ref().is_some_and(|p| {
+-            p.width == pic.width
++            !p.imported
++                && p.width == pic.width
+                 && p.height == height
+                 && p.layout == pic.layout
+-                && (0..n).all(|i| p.sizes[i] == (pic.plane(i).width, tex_h(pic.plane(i))))
++                && (0..n).all(|i| p.sizes[i] == (src[i].width, tex_h(src[i])))
+         });
+         if !fits {
+-            let sizes: Vec<_> = (0..n).map(|i| (pic.plane(i).width, tex_h(pic.plane(i)))).collect();
++            let sizes: Vec<_> = (0..n).map(|i| (src[i].width, tex_h(src[i]))).collect();
+             tracing::debug!("canvas textures {}x{}, {:?} {sizes:?}", pic.width, height, pic.layout);
+-            self.planes = Some(self.make_planes(pic.width, height, pic.layout, sizes));
++            let fresh = self.make_planes(pic.width, height, pic.layout, sizes);
++            if let Some(old) = self.planes.replace(fresh) {
++                self.retire(old);
++            }
+         }
+         let planes = self.planes.as_ref().unwrap();
+         for (i, t) in planes.textures.iter().enumerate() {
+-            let plane = pic.plane(i);
++            let plane = src[i];
+             let (w, h, tex_h) = (plane.width, plane.height, planes.sizes[i].1);
+             let y0 = tile * h;
+             if y0 >= tex_h {
+diff --git a/src/video/decoder.rs b/src/video/decoder.rs
+--- a/src/video/decoder.rs
++++ b/src/video/decoder.rs
+@@ -8,8 +8,9 @@
+ //! back to tiles by PTS.
+ 
+ use std::ffi::{CStr, CString};
++use std::os::fd::{FromRawFd, OwnedFd};
+ use std::ptr;
+-use std::sync::atomic::{AtomicU8, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+ 
+ use anyhow::{Result, anyhow, bail};
+ 
+@@ -71,7 +72,7 @@
+     }
+ }
+ 
+-/// A decoded picture.
++/// A decoded picture: samples in memory, or an exported surface.
+ pub struct Picture {
+     pub pts: i64,
+     pub width: u32,
+@@ -79,24 +80,45 @@
+     pub chroma_width: u32,
+     pub chroma_height: u32,
+     pub layout: Layout,
+-    frame: FrameRef,
++    inner: Inner,
+     /// The decoder flagged concealment or a reference error in this frame.
+     pub damaged: bool,
+ }
+ 
++enum Inner {
++    /// Downloaded samples; the renderer copies them up.
++    Cpu(FrameRef),
++    /// An exported surface. `mapped` is what keeps the decoder from using the
++    /// surface again while the renderer still samples it: dropping the
++    /// picture is what gives the surface back.
++    Gpu { mapped: FrameRef, buf: Dmabuf },
++}
++
+ impl Picture {
+-    /// Plane `i` of `layout.planes()`; plane 0 holds luma.
+-    pub fn plane(&self, i: usize) -> PlaneRef<'_> {
++    /// Plane `i` in memory, or None for a picture the renderer takes as the
++    /// surface it already is.
++    pub fn plane(&self, i: usize) -> Option<PlaneRef<'_>> {
++        let f = match &self.inner {
++            Inner::Cpu(f) => f.0,
++            Inner::Gpu { .. } => return None,
++        };
+         let (w, h) = match (self.layout, i) {
+             (Layout::Vuyx, _) | (_, 0) => (self.width, self.height),
+             _ => (self.chroma_width, self.chroma_height),
+         };
+         let row = (w * self.layout.texel_bytes(i)) as usize;
+         unsafe {
+-            let f = self.frame.0;
+             let stride = (*f).linesize[i] as u32;
+             let len = if h == 0 { 0 } else { (h - 1) as usize * stride as usize + row };
+-            PlaneRef { data: std::slice::from_raw_parts((*f).data[i], len), stride, width: w, height: h }
++            Some(PlaneRef { data: std::slice::from_raw_parts((*f).data[i], len), stride, width: w, height: h })
++        }
++    }
++
++    /// The surface, when this picture is one the GPU can sample directly.
++    pub fn dmabuf(&self) -> Option<&Dmabuf> {
++        match &self.inner {
++            Inner::Gpu { buf, .. } => Some(buf),
++            Inner::Cpu(_) => None,
+         }
+     }
+ }
+@@ -177,6 +199,62 @@
+     }
+ }
+ 
++/// The renderer runs on Vulkan and was granted the DMA-BUF import feature,
++/// so an exported surface is something it can sample. Set once its device
++/// exists; until then every picture is copied down the old way.
++static DMABUF_IMPORT: AtomicBool = AtomicBool::new(false);
++
++/// `--no-zero-copy` clears this.
++static ZERO_COPY: AtomicBool = AtomicBool::new(true);
++
++pub fn set_dmabuf_import(on: bool) {
++    DMABUF_IMPORT.store(on, Ordering::Relaxed);
++}
++
++/// Whether surfaces are still being handed over. The renderer reads it to say
++/// once why it stopped.
++pub fn dmabuf_import() -> bool {
++    DMABUF_IMPORT.load(Ordering::Relaxed)
++}
++
++pub fn set_zero_copy(on: bool) {
++    ZERO_COPY.store(on, Ordering::Relaxed);
++}
++
++/// Whether to hand surfaces over as DMA-BUFs. Read per picture because the
++/// decoder outlives neither the renderer nor the flag.
++fn zero_copy() -> bool {
++    DMABUF_IMPORT.load(Ordering::Relaxed) && ZERO_COPY.load(Ordering::Relaxed)
++}
++
++/// DRM fourccs of the two layers a VAAPI NV12 surface exports as: luma, then
++/// the interleaved chroma pairs. Anything else is a layout the renderer's
++/// textures would not describe, so that picture is copied instead.
++const DRM_R8: u32 = u32::from_le_bytes(*b"R8  ");
++const DRM_GR88: u32 = u32::from_le_bytes(*b"GR88");
++
++/// One plane of an exported surface, as a range inside [`Dmabuf::fd`].
++#[derive(Clone, Copy, Default)]
++pub struct DmabufPlane {
++    pub fourcc: u32,
++    /// Size in texels.
++    pub width: u32,
++    pub height: u32,
++    /// Bytes from one line to the next, and from the start of the buffer.
++    pub pitch: u64,
++    pub offset: u64,
++}
++
++/// A decoded surface the GPU can sample as it is, with no CPU in the way.
++pub struct Dmabuf {
++    /// The exported buffer. The renderer borrows it once per plane, because
++    /// importing takes ownership of the descriptor it is given.
++    pub fd: OwnedFd,
++    pub modifier: u64,
++    /// Luma then chroma.
++    pub planes: [DmabufPlane; 2],
++}
++
+ pub struct Decoder {
+     ctx: *mut ffi::AVCodecContext,
+     pkt: *mut ffi::AVPacket,
+@@ -190,6 +268,10 @@
+     lenient: bool,
+     /// GPU frame downloads failed in a row.
+     transfer_failures: u32,
++    /// Pictures handed over as surfaces instead of copies.
++    exported: u64,
++    /// Exporting was refused once; do not ask again this decoder's life.
++    export_refused: bool,
+ }
+ 
+ // The decoder is used from a single thread at a time; the raw pointers are
+@@ -211,6 +293,48 @@
+ 
+ const EAGAIN: i32 = -(libc::EAGAIN);
+ 
++/// Reads an exported surface into the two ranges the renderer makes textures
++/// from, or None for a layout it cannot name: more objects than one, a layer
++/// that is not the 8-bit NV12 pair, a modifier nobody told it about, or a
++/// plane that does not fit in the buffer.
++///
++/// The descriptor's own fds stay with the frame that owns them; this takes a
++/// second reference of its own.
++unsafe fn take_dmabuf(d: &ffi::AVDRMFrameDescriptor, w: u32, h: u32) -> Option<Dmabuf> {
++    unsafe {
++        if d.nb_objects != 1 || d.nb_layers != 2 {
++            return None;
++        }
++        let obj = &d.objects[0];
++        // DRM_FORMAT_MOD_INVALID: nothing can be said about the layout.
++        if obj.fd < 0 || obj.format_modifier == u64::MAX {
++            return None;
++        }
++        let size = obj.size as u64;
++        // Luma is one byte a texel, the interleaved pair covers two columns.
++        let want = [(DRM_R8, w, h, 1u64), (DRM_GR88, w.div_ceil(2), h.div_ceil(2), 2u64)];
++        let mut planes = [DmabufPlane::default(); 2];
++        for (i, &(fourcc, pw, ph, texel)) in want.iter().enumerate() {
++            let layer = &d.layers[i];
++            let p = &layer.planes[0];
++            if layer.nb_planes != 1 || layer.format != fourcc || p.object_index != 0 {
++                return None;
++            }
++            let (offset, pitch) = (p.offset.max(0) as u64, p.pitch.max(0) as u64);
++            if pitch < pw as u64 * texel || offset + pitch * ph as u64 > size {
++                return None;
++            }
++            planes[i] = DmabufPlane { fourcc, width: pw, height: ph, pitch, offset };
++        }
++        let raw = libc::dup(obj.fd);
++        if raw < 0 {
++            tracing::debug!("dup of the exported surface failed: {}", std::io::Error::last_os_error());
++            return None;
++        }
++        Some(Dmabuf { fd: OwnedFd::from_raw_fd(raw), modifier: obj.format_modifier, planes })
++    }
++}
++
+ /// Takes the hardware format `HW` if libavcodec offers it. Otherwise the
+ /// default is software decoding, which `extract` notices and reports.
+ unsafe extern "C" fn pick_format<const HW: PixFmt::Type>(
+@@ -305,6 +429,8 @@
+                 broken: false,
+                 lenient: false,
+                 transfer_failures: 0,
++                exported: 0,
++                export_refused: false,
+             };
+             if dec.pkt.is_null() || dec.frame.is_null() {
+                 bail!("allocating FFmpeg packet/frame failed");
+@@ -407,6 +533,14 @@
+                     x if x == PixFmt::AV_PIX_FMT_YUV420P || x == PixFmt::AV_PIX_FMT_YUVJ420P => Some(false),
+                     other => return self.unsupported(other),
+                 };
++                // A 4:2:0 surface goes to the renderer as it is when the GPU
++                // can take it: exporting costs hundredths of a millisecond,
++                // the download below tens of them on a small iGPU.
++                if full_chroma == Some(false) && zero_copy() && !self.export_refused {
++                    if let Some(p) = self.export(f, pts, damaged) {
++                        return Some(p);
++                    }
++                }
+                 // Downloads in the first format the driver offers.
+                 let mut sw = ffi::av_frame_alloc();
+                 if sw.is_null() {
+@@ -465,7 +599,65 @@
+                 chroma_width: cw,
+                 chroma_height: ch,
+                 layout,
+-                frame,
++                inner: Inner::Cpu(frame),
++                damaged,
++            })
++        }
++    }
++
++    /// Pictures that went out as surfaces rather than copies, for the
++    /// per-second stats; read the delta, since a restart zeroes it.
++    pub fn exported(&self) -> u64 {
++        self.exported
++    }
++
++    /// Maps the surface into a DMA-BUF the renderer samples in place.
++    /// Nothing is copied, and the mapped frame is kept as the picture's own
++    /// reference: the surface returns to the driver's pool only when the
++    /// picture is dropped, which is what keeps a decode from landing on a
++    /// surface the GPU is still reading.
++    unsafe fn export(&mut self, f: *mut ffi::AVFrame, pts: i64, damaged: bool) -> Option<Picture> {
++        unsafe {
++            let mut g = ffi::av_frame_alloc();
++            if g.is_null() {
++                return None;
++            }
++            (*g).format = PixFmt::AV_PIX_FMT_DRM_PRIME;
++            let r = ffi::av_hwframe_map(g, f, ffi::AV_HWFRAME_MAP_READ as i32);
++            if r < 0 {
++                ffi::av_frame_free(&mut g);
++                if r == -libc::ENOSYS && !self.export_refused {
++                    self.export_refused = true;
++                    tracing::info!("{} surfaces cannot be exported; pictures are copied", self.backend.name());
++                }
++                return None;
++            }
++            let d = (*g).data[0] as *const ffi::AVDRMFrameDescriptor;
++            let (w, h) = ((*f).width as u32, (*f).height as u32);
++            let buf = if d.is_null() { None } else { take_dmabuf(&*d, w, h) };
++            let Some(buf) = buf else {
++                ffi::av_frame_free(&mut g);
++                if !self.export_refused {
++                    self.export_refused = true;
++                    tracing::info!(
++                        "{} exported a layout the renderer has no textures for; pictures are copied",
++                        self.backend.name()
++                    );
++                }
++                return None;
++            };
++            self.exported += 1;
++            if self.exported == 1 {
++                tracing::info!("picture path: {} surface sampled by the GPU as it is, no copy", self.backend.name());
++            }
++            Some(Picture {
++                pts,
++                width: w,
++                height: h,
++                chroma_width: w.div_ceil(2),
++                chroma_height: h.div_ceil(2),
++                layout: Layout::SemiPlanar,
++                inner: Inner::Gpu { mapped: FrameRef(g), buf },
+                 damaged,
+             })
+         }
+@@ -547,7 +739,7 @@
+                 Layout::SemiPlanar => (c.min(1), c.saturating_sub(1)),
+                 Layout::Vuyx => (0, [2, 1, 0][c]),
+             };
+-            let pl = p.plane(i);
++            let pl = p.plane(i).expect("software decoding leaves no surfaces");
+             let bpt = p.layout.texel_bytes(i);
+             assert!(pl.stride >= pl.width * bpt);
+             assert_eq!(pl.data.len(), ((pl.height - 1) * pl.stride + pl.width * bpt) as usize);

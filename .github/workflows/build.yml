@@ -154,6 +154,47 @@ jobs:
           rm -f /tmp/tests.txt
           echo "patched: --video-codec h264 offers the 123 bank alone and decodes it"
 
+      - name: Apply the zero-copy picture path patch
+        run: |
+          set -euo pipefail
+          # Same arrangement as above: src/ mirrors upstream, so the DMA-BUF
+          # path rides as a patch on top of the H.264 one. It spans the FFI
+          # allowlist, the decoder, the stats line and the renderer, which is
+          # most of the frame path, so drift upstream has to stop the build
+          # here rather than quietly fall back to copying frames.
+          if ! git apply --check .github/patches/zero-copy.patch; then
+            echo "::error::.github/patches/zero-copy.patch no longer applies on top of h264-receive.patch. Re-cut it against ${{ needs.sync.outputs.upstream }}."
+            git diff --stat
+            exit 1
+          fi
+          git apply .github/patches/zero-copy.patch
+          # Bindings for the mapping API, which is what exports a surface...
+          grep -q 'hwcontext_drm.h' build.rs
+          grep -q 'av_hwframe_map' build.rs
+          grep -q 'fn take_dmabuf' src/video/decoder.rs
+          # ...and the renderer imports the descriptor instead of uploading.
+          grep -q 'texture_from_dmabuf_fd' src/ui/render.rs
+          grep -q 'VULKAN_EXTERNAL_MEMORY_DMA_BUF' src/ui/render.rs
+          # A surface is pinned by the picture that exported it, so the last
+          # canvases are kept rather than freed with the frame.
+          grep -q 'fn retire' src/ui/render.rs
+          # Surfaced pictures are counted in the stats line, which is how a
+          # regression back to copies shows up in a session log.
+          grep -q 'surfaced/s' src/session/media.rs
+          touch zero-copy.applied
+          cargo check --locked
+          cargo test --locked 2>&1 | tee /tmp/zc-tests.txt || true
+          passed=$(awk '/test result: ok\./ {s += $4} END {print s + 0}' /tmp/zc-tests.txt)
+          if grep -qE 'test result: FAILED|error\[E|error: test failed' /tmp/zc-tests.txt \
+               || [ "${passed}" -lt 100 ]; then
+            tail -40 /tmp/zc-tests.txt
+            echo "::error::the test suite did not pass with the zero-copy patch applied (${passed} passed)"
+            exit 1
+          fi
+          echo "${passed} tests passed with the zero-copy patch applied"
+          rm -f /tmp/zc-tests.txt
+          echo "patched: 4:2:0 surfaces reach the window without a CPU copy"
+
       - name: Build release binary
         env:
           # Cargo debug=1; the packaging step splits the resulting .debug_* out of the
@@ -173,6 +214,8 @@ jobs:
           # The flag has to reach the shipped binary, not just the tree.
           ./target/release/pippin --help | grep -q -- '--video-codec' \
             || { echo "::error::--video-codec is missing from --help"; exit 1; }
+          ./target/release/pippin --help | grep -q -- '--no-zero-copy' \
+            || { echo "::error::--no-zero-copy is missing from --help"; exit 1; }
 
       - name: Package .deb
         env:
@@ -186,6 +229,7 @@ jobs:
           deb_version="${version}+ci${RUN_NUMBER}"
           # So `pippin-debug`'s env.txt can tell a patched build from a clean one.
           if [ -f h264-receive.applied ]; then deb_version="${deb_version}.h264"; fi
+          if [ -f zero-copy.applied ]; then deb_version="${deb_version}.zc"; fi
 
           rm -rf debroot
           # debug=1 pulls in ~167 MiB of .debug_* sections, which no installed package
@@ -266,14 +310,16 @@ jobs:
           fi
           # The shipped binary has to carry the fallback, not just the tree it was
           # cut from: a stale target directory would otherwise ship a clean client
-          # that the launcher's environment variables do nothing to.
+          # that the launcher's environment variables do nothing to. The last two
+          # needles are the zero-copy path, whose strings only exist if the patch
+          # was applied before this build.
           dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -xO ./usr/bin/pippin > /tmp/shipped-pippin
-          for needle in PIPPIN_VIDEO_CODEC PIPPIN_H264_DUMP video-codec; do
+          for needle in PIPPIN_VIDEO_CODEC PIPPIN_H264_DUMP video-codec no-zero-copy surfaced/s; do
             grep -aq "${needle}" /tmp/shipped-pippin \
               || { echo "::error::the packaged binary has no ${needle}"; rm -f /tmp/shipped-pippin; exit 1; }
           done
           rm -f /tmp/shipped-pippin
-          dpkg-deb -f "${DEB_FILE}" Version | grep -q '\.h264$' \
+          dpkg-deb -f "${DEB_FILE}" Version | grep -q '\.zc$' \
             || { echo "::error::the version does not record the applied patch"; exit 1; }
           python3 -c "import ast,sys; ast.parse(open('.github/packaging/h264-dump-info.py').read())"
           # The likeliest real outcome is an empty capture, so the analyzer has to
