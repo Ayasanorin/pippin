@@ -122,10 +122,12 @@ jobs:
           grep -q video_codec src/main.rs
           grep -q 'pub mod h264' src/rtp/mod.rs
           grep -q AVC_IDR_RETRY src/session/media.rs
-          # The bounded hold: without it an outage the host ignores keeps the
-          # screen frozen for as long as it takes its own IDR to arrive.
+          # The escalation: an outage the host ignores keeps the screen frozen
+          # for as long as its own IDR takes, so past the hold limit the media
+          # session is offered again, which restarts the host's encoder.
           grep -q AVC_HOLD_LIMIT src/session/media.rs
-          grep -q 'fn keep_frozen' src/session/media.rs
+          grep -q 'fn escalate' src/session/media.rs
+          grep -q 'control.reoffer()' src/session/media.rs
           touch h264-receive.applied
           cargo check --locked
           # Upstream keeps byte-exact tests for the 0x1c offer and for the
