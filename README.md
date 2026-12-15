@@ -12,6 +12,7 @@ Normally reserved for Mac-to-Mac connections, Apple's high-performance mode deli
 * **Zero-Lag Cursor:** Renders the cursor locally so mouse movement always feels instant.
 * **GPU-Accelerated:** Uses hardware decoding via CUDA or VAAPI whenever supported.
 * **Two-Way Clipboard:** Copy and paste text and images seamlessly between Linux and macOS.
+* **Your Shortcuts, Your Way:** Sends desktop shortcuts to the Mac when you want them there, and remaps the modifier keys to suit you.
 
 ## Requirements
 
@@ -91,7 +92,13 @@ Unless `--dialog` is passed, `pippin` checks for your password in the following 
 pass show mac | pippin my-mac.local -u alice --password-stdin
 ```
 
-When prompted interactively, `pippin` offers to save your password to the desktop keyring. You can also pass `--save-password` to save it automatically, or `--forget-password` to remove an existing entry.
+The connect dialog has two separate checkboxes, both off until you tick them:
+* **Remember host and user** fills in the last Mac you connected to the next time the dialog opens. They are stored in `~/.local/state/pippin/last-connection` (or under `$XDG_STATE_HOME`), never with the password.
+* **Remember password** stores the password in your desktop keyring only. It starts out ticked if the keyring already has one for that host and user, and is hidden if there is no keyring.
+
+With both ticked, press Enter to connect. Changes take effect once you're connected: untick a checkbox and connect to forget what it had stored. `--port` isn't remembered, and saved passwords belong to a port.
+
+When prompted in a terminal, `pippin` offers to save your password to the desktop keyring. You can also pass `--save-password` to save it automatically, or `--forget-password` to remove an existing entry.
 
 ## Options
 
@@ -106,6 +113,8 @@ When prompted interactively, `pippin` offers to save your password to the deskto
 | `--after-loss idr\|conceal` | On packet loss, freeze until the next keyframe (`idr`, default) or continue with visual artifacts (`conceal`). |
 | `--no-audio` | Mute audio and instruct the Mac not to stream sound. |
 | `--swap-ctrl-cmd` | Map `Ctrl` to `⌘`. By default, `Super` is `⌘` and `Alt` is `⌥`. |
+| `--map KEY=MODIFIER` | Choose what `ctrl`, `super` and `alt` do on the Mac: `ctrl`, `cmd`, `option` or `none`. Separate entries with commas, and prefix a key with `left-` or `right-` for one side, e.g. `--map ctrl=cmd,super=ctrl,right-alt=none`. |
+| `--capture-on-click` | Capture input when you click into the Mac (see [Session Toolbar](#session-toolbar)). |
 | `-v`, `-vv` | Enable debug or trace logging (passwords and clipboard contents are never logged). |
 
 ## Session Toolbar
@@ -114,10 +123,13 @@ A small handle rests at the top of the viewer. Point at it to expand the toolbar
 
 * **½** streams at half resolution: a quarter of the pixels, so less bandwidth and softer text. On a 2× screen the Mac's layout is unchanged; on a 1× screen the Mac's desktop also appears twice as large.
 * **Fullscreen** toggles borderless fullscreen (also **Ctrl+Alt+Enter**).
+* **Capture input** (the padlock, also **Ctrl+Alt+G**) sends your desktop's own shortcuts, such as `Super` combinations, to the Mac and keeps the mouse in the window. **Ctrl+Alt+G** releases it again; so does switching to another window. Some desktops ask permission first or keep a few shortcuts; **ⓘ** shows if something isn't captured. On X11, release it before you leave: many screen lockers can't lock while input is captured.
 * **Restart** reconnects the session, even with `--no-reconnect`.
 * **ⓘ** shows the connection status, the active decoder and the shortcuts. It turns amber while connecting.
 
-Drag the toolbar, by its grip or anywhere on it, to move it out of the way; it keeps its place across resizes and fullscreen. **Ctrl+Alt+M** hides or shows it. These shortcuts use the physical Ctrl and Alt keys even with `--swap-ctrl-cmd`; every other key, including Esc, goes to the Mac.
+Drag the toolbar, by its grip or anywhere on it, to move it out of the way; it keeps its place across resizes and fullscreen. **Ctrl+Alt+M** hides or shows it. These shortcuts use the physical Ctrl and Alt keys even with `--swap-ctrl-cmd` or `--map`; every other key, including Esc, goes to the Mac.
+
+With `--capture-on-click`, clicking into the Mac captures input. After you release it with **Ctrl+Alt+G**, clicks don't capture again until you've switched to another window and back.
 
 The toolbar never takes the keyboard, and it only takes the mouse while the pointer is over it. Resolution persists across reconnects during this run, and changing it also resizes the remote display with `--no-auto-resize`.
 

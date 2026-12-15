@@ -2737,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "pippin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -2776,9 +2776,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
  "winit",
  "wl-clipboard-rs",
+ "x11-dl",
 ]
 
 [[package]]

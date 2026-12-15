@@ -12,6 +12,7 @@ mod errors;
 #[cfg(test)]
 mod interop_tests;
 mod proto;
+mod remember;
 mod rtp;
 mod session;
 mod ui;
@@ -21,7 +22,8 @@ use std::io::{BufRead, IsTerminal};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -29,6 +31,24 @@ use clap::Parser;
 use proto::handshake::SessionMode;
 use rtp::assembler::HoldMode;
 use video::decoder::DecoderKind;
+
+/// One monotonic origin per connection attempt, including retries in the same window.
+#[derive(Clone, Copy)]
+pub(crate) struct Startup {
+    generation: u64,
+    start: Instant,
+}
+
+impl Startup {
+    fn begin() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { generation: NEXT.fetch_add(1, Ordering::Relaxed), start: Instant::now() }
+    }
+
+    fn mark(self, stage: &'static str) {
+        tracing::debug!(attempt = self.generation, elapsed_ms = self.start.elapsed().as_millis() as u64, stage, "startup");
+    }
+}
 
 #[derive(Parser)]
 #[command(version, about = "Connect to a Mac's built-in Screen Sharing in high-performance mode")]
@@ -96,6 +116,15 @@ struct Cli {
     /// Send Ctrl as Command and Super as Control.
     #[arg(long)]
     swap_ctrl_cmd: bool,
+    /// Choose what Ctrl, Super and Alt do on the Mac (ctrl, cmd, option or
+    /// none), e.g. ctrl=cmd,right-alt=none. Takes precedence over
+    /// --swap-ctrl-cmd.
+    #[arg(long, value_name = "KEY=MODIFIER", value_delimiter = ',')]
+    map: Vec<ui::keymap::Remap>,
+    /// Capture input when you click into the Mac: desktop shortcuts go to
+    /// the Mac and the mouse stays in the window until Ctrl+Alt+G.
+    #[arg(long)]
+    capture_on_click: bool,
     /// Video decoder. auto tries CUDA, then VAAPI, then software, and falls
     /// back further if a hardware decoder can't handle the stream.
     #[arg(long, value_enum, default_value_t = DecoderKind::Auto)]
@@ -245,7 +274,7 @@ fn run() -> Result<()> {
         (credentials::Mode::Dialog, ..) => return dialog_loop(&mut event_loop, &cli, &store),
         _ => bail!("the host and --user are required (or use --dialog)"),
     };
-    connect(&mut event_loop, &cli, &store, &host, &user, password, source, save, false).map(drop)
+    connect(&mut event_loop, &cli, &store, &host, &user, password, source, save, None).map(drop)
 }
 
 /// Shows the connect dialog until a session runs or the user cancels; any
@@ -255,19 +284,22 @@ fn dialog_loop(
     cli: &Cli,
     store: &Arc<dyn credentials::Store>,
 ) -> Result<()> {
+    let state_file = remember::path();
+    let remembered = state_file.as_deref().and_then(remember::load);
+    let (host, user) = remember::prefill(cli.host.as_deref(), cli.user.as_deref(), remembered.as_ref());
     let mut fields = ui::dialog::Fields {
-        host: cli.host.clone().unwrap_or_default(),
-        user: cli.user.clone().unwrap_or_default(),
+        host,
+        user,
         password: cli.password.clone().unwrap_or_default(),
-        save: cli.save_password,
+        remember_target: remembered.is_some(),
+        remember_password: false,
+        // --save-password is as good as a tick by hand.
+        password_choice_made: cli.save_password,
     };
     let mut error = None;
     let port = cli.port;
     // Probed once: the keyring doesn't come and go while the dialog is open.
     let keyring = credentials::available(store.as_ref(), &credentials::account(&fields.user, &fields.host, port));
-    if !keyring {
-        fields.save = false;
-    }
     let stored = |host: &str, user: &str| match store.get(&credentials::account(user, host, port)) {
         Ok(p) => p,
         Err(e) => {
@@ -275,12 +307,13 @@ fn dialog_loop(
             None
         }
     };
+    let has_saved = {
+        let store = store.clone();
+        move |host: &str, user: &str| matches!(store.get(&credentials::account(user, host, port)), Ok(Some(_)))
+    };
+    fields.remember_password = keyring && (cli.save_password || has_saved(&fields.host, &fields.user));
     loop {
-        let has_saved = {
-            let store = store.clone();
-            move |host: &str, user: &str| matches!(store.get(&credentials::account(user, host, port)), Ok(Some(_)))
-        };
-        let Some(f) = ui::dialog::run(event_loop, fields.clone(), error.take(), keyring, has_saved)? else {
+        let Some(f) = ui::dialog::run(event_loop, fields.clone(), error.take(), keyring, has_saved.clone())? else {
             return Ok(());
         };
         let Some((password, source)) = credentials::dialog_password(f.password.clone(), || stored(&f.host, &f.user))
@@ -289,7 +322,12 @@ fn dialog_loop(
             fields = f;
             continue;
         };
-        match connect(event_loop, cli, store, &f.host, &f.user, password, source, f.save, true)? {
+        let choices = DialogChoices {
+            state_file: state_file.clone(),
+            remember_target: f.remember_target,
+            remember_password: f.password_choice().filter(|_| keyring),
+        };
+        match connect(event_loop, cli, store, &f.host, &f.user, password, source, false, Some(choices))? {
             Outcome::Done => return Ok(()),
             Outcome::Retry { msg, wrong_password } => {
                 error = Some(msg);
@@ -307,8 +345,18 @@ enum Outcome {
     Retry { msg: String, wrong_password: bool },
 }
 
-/// Runs one session. For a dialog password every failure comes back as
-/// `Retry` so the dialog can show it and ask again.
+/// What the connect dialog's checkboxes ask for once the Mac accepts the
+/// login.
+struct DialogChoices {
+    state_file: Option<PathBuf>,
+    remember_target: bool,
+    /// `None` leaves the keyring alone.
+    remember_password: Option<bool>,
+}
+
+/// Runs one session. With `dialog` its checkboxes decide what to remember
+/// instead of `save`, and every failure comes back as `Retry` so the dialog
+/// can show it and ask again.
 #[allow(clippy::too_many_arguments)]
 fn connect(
     event_loop: &mut winit::event_loop::EventLoop<ui::Tagged>,
@@ -319,8 +367,10 @@ fn connect(
     password: String,
     source: credentials::Source,
     save: bool,
-    from_dialog: bool,
+    dialog: Option<DialogChoices>,
 ) -> Result<Outcome> {
+    let from_dialog = dialog.is_some();
+    let startup = Startup::begin();
     let host = match resolve_ipv4(host_name, cli.port) {
         Ok(h) => h,
         Err(e) if from_dialog => return Ok(Outcome::Retry { msg: format!("{e:#}"), wrong_password: false }),
@@ -336,13 +386,21 @@ fn connect(
     let on_auth: session::AuthHook = {
         let (store, account, password) = (store.clone(), account.clone(), password.clone());
         let (rejected, authed) = (rejected.clone(), authed.clone());
+        let target = remember::Target { host: host_name.to_owned(), user: user.to_owned() };
         Arc::new(move |ok| {
             rejected.store(!ok, Ordering::SeqCst);
             if ok && authed.swap(true, Ordering::SeqCst) {
                 return;
             }
             // Runs on the control thread; never asks here.
-            credentials::after_auth(store.as_ref(), &account, &password, source, ok, save, || false);
+            let store = store.as_ref();
+            let Some(d) = &dialog else {
+                return credentials::after_auth(store, &account, &password, source, ok, save, || false);
+            };
+            if let Some(file) = &d.state_file {
+                remember::after_auth(file, &target, ok, d.remember_target);
+            }
+            credentials::after_dialog_auth(store, &account, &password, source, ok, d.remember_password);
         })
     };
     let audio = if cli.no_audio {
@@ -353,6 +411,7 @@ fn connect(
             .ok()
     };
     let cfg = session::Config {
+        startup,
         host,
         port: cli.port,
         user: user.to_owned(),
@@ -388,7 +447,8 @@ fn connect(
         size: cli.size,
         scale: cli.scale,
         auto_resize: !cli.no_auto_resize,
-        swap_ctrl_cmd: cli.swap_ctrl_cmd,
+        modifiers: ui::keymap::ModifierMap::new(cli.swap_ctrl_cmd, &cli.map),
+        capture_on_click: cli.capture_on_click,
         reconnect: !cli.no_reconnect,
     };
     let result = ui::run(event_loop, cfg, opts);
