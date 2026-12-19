@@ -111,6 +111,7 @@ When prompted in a terminal, `pippin` offers to save your password to the deskto
 | `--render-scale 0.5` | Stream at half resolution. Softens text slightly in exchange for a 75% bandwidth reduction; on a 1× display the Mac's desktop also appears twice as large. |
 | `--decoder <TYPE>` | Choose video decoder: `auto` (default), `cuda`, `vaapi`, or `software`. Use `--vaapi-device` to specify a render node. |
 | `--after-loss idr\|conceal` | On packet loss, freeze until the next keyframe (`idr`, default) or continue with visual artifacts (`conceal`). |
+| `--share-ports` | Allow another `pippin` session, to a different Mac, at the same time. Both sessions need this flag. |
 | `--no-audio` | Mute audio and instruct the Mac not to stream sound. |
 | `--swap-ctrl-cmd` | Map `Ctrl` to `⌘`. By default, `Super` is `⌘` and `Alt` is `⌥`. |
 | `--map KEY=MODIFIER` | Choose what `ctrl`, `super` and `alt` do on the Mac: `ctrl`, `cmd`, `option` or `none`. Separate entries with commas, and prefix a key with `left-` or `right-` for one side, e.g. `--map ctrl=cmd,super=ctrl,right-alt=none`. |
@@ -158,7 +159,7 @@ sudo sysctl -w net.core.rmem_max=8388608
 ## Limitations
 
 * **Clipboard:** Supports text and images, but not file transfers.
-* **Single Instance / IPv4:** Media ports are fixed, limiting `pippin` to IPv4 and one active session per client machine.
+* **IPv4 / Fixed Ports:** Media ports are fixed, limiting `pippin` to IPv4 and one active session per client machine. To connect to two Macs at once, start both sessions with `--share-ports`.
 
 ## Development
 
@@ -170,6 +171,7 @@ cargo test
 
 * **Wire Format Tests:** `src/interop_tests.rs` verifies the protocol byte-for-byte against reference test vectors.
 * **Decoder Tests:** Marked `--ignored` by default as they require sample HEVC streams in `PIPPIN_TEST_HEVC_DIR`. You can generate these using FFmpeg (`testsrc2` + `libx265`); see `src/video/decoder.rs` for expected filenames.
+* **Stream Dumps:** Set `PIPPIN_DUMP_HEVC=/tmp/mac.hevc` to record the decoder's input. `/tmp/mac.idx` then has one line per access unit: tile, offset, length and time in µs.
 * **Network Telemetry:** Pass `--stats-json FILE` to log per-second metrics (schema in `src/session/metrics.rs`).
 * **Live Control:** Set `PIPPIN_CONTROL_FIFO=/tmp/pippin.ctl` to adjust parameters on the fly (e.g., `echo 'render_scale 0.5' > /tmp/pippin.ctl`). Supported commands (`render_scale`, `after_loss`, `hold`, `recovery`, `ltr`, `fps`, `keyframe`, `restart`) are documented in `src/session/operating.rs`.
 * **AUR Packaging:** AUR package definitions live in `packaging/aur/`. After tagging a release, bump `pkgver` in `packaging/aur/pippin/PKGBUILD`, then run `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO` before pushing to the AUR.
